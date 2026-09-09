@@ -14,8 +14,12 @@ function saveLocalUploadAudits(audits) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(sortUploadAudits(audits)));
 }
 
-function sortUploadAudits(audits) {
+export function sortUploadAudits(audits) {
   return [...audits].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+}
+
+export function cacheUploadAudits(audits) {
+  saveLocalUploadAudits(audits);
 }
 
 function toUploadAudit(row) {
@@ -44,15 +48,21 @@ function toRow(audit) {
   return row;
 }
 
-export async function loadUploadAudits() {
+export async function loadUploadAudits(options = {}) {
+  const limit = Number(options.limit || 0);
+
   if (!supabase) {
-    return { audits: sortUploadAudits(loadLocalUploadAudits()), mode: 'local' };
+    const audits = sortUploadAudits(loadLocalUploadAudits());
+    return { audits: limit > 0 ? audits.slice(0, limit) : audits, mode: 'local' };
   }
 
-  const { data, error } = await supabase
+  let query = supabase
     .from('upload_audits')
     .select('*')
     .order('created_at', { ascending: false });
+  if (limit > 0) query = query.limit(limit);
+
+  const { data, error } = await query;
 
   if (error) {
     if (error.code === '42P01') return { audits: sortUploadAudits(loadLocalUploadAudits()), mode: 'local' };
@@ -87,4 +97,23 @@ export async function createUploadAudit(audit) {
     ...loadLocalUploadAudits().filter((item) => item.id !== savedAudit.id),
   ]);
   return savedAudit;
+}
+
+export function subscribeToUploadAuditChanges(onChange) {
+  if (!supabase) return () => {};
+
+  const channel = supabase
+    .channel('public:upload_audits')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'upload_audits' }, (payload) => {
+      onChange({
+        audit: payload.new?.id ? toUploadAudit(payload.new) : null,
+        eventType: payload.eventType,
+        oldId: payload.old?.id,
+      });
+    })
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel);
+  };
 }

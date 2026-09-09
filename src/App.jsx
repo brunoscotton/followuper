@@ -188,7 +188,13 @@ import {
   updateRegularizationEntry,
 } from './services/regularizationRepository';
 import { generateContractPdf } from './services/contractsPdfService';
-import { createUploadAudit, loadUploadAudits } from './services/uploadAuditsRepository';
+import {
+  cacheUploadAudits,
+  createUploadAudit,
+  loadUploadAudits,
+  sortUploadAudits,
+  subscribeToUploadAuditChanges,
+} from './services/uploadAuditsRepository';
 import {
   loadRotaxPartsCatalog,
   normalizePartNumber,
@@ -3058,13 +3064,63 @@ export function App() {
           const unsubscribeQuotes = subscribeToQuoteChanges(({ eventType, quote, oldId }) => {
             setQuotes((current) => syncCollection(current, eventType, quote, oldId, sortQuotes, cacheQuotes));
           });
+          const unsubscribeOnlineQuotes = subscribeToOnlineQuoteChanges(({ eventType, onlineQuote, oldId }) => {
+            setOnlineQuotes((current) =>
+              syncCollection(current, eventType, onlineQuote, oldId, sortOnlineQuotes, cacheOnlineQuotes),
+            );
+          });
+          const unsubscribeReminders = subscribeToReminderChanges(({ eventType, reminder, oldId }) => {
+            setReminders((current) => syncCollection(current, eventType, reminder, oldId, sortReminders, cacheReminders));
+          });
+          const unsubscribeUploadAudits = subscribeToUploadAuditChanges(({ eventType, audit, oldId }) => {
+            setUploadAudits((current) =>
+              syncCollection(current, eventType, audit, oldId, sortUploadAudits, cacheUploadAudits).slice(0, 60),
+            );
+          });
 
           unsubscribeRealtime = () => {
             unsubscribeQuotes();
+            unsubscribeOnlineQuotes();
+            unsubscribeReminders();
+            unsubscribeUploadAudits();
           };
         }
 
         setIsLoading(false);
+
+        const essentialTasks = [
+          { key: 'onlineQuotes', label: 'Cotações online', promise: loadOnlineQuotes() },
+          { key: 'reminders', label: 'Lembretes', promise: loadReminders() },
+          { key: 'uploadAudits', label: 'Últimos uploads', promise: loadUploadAudits({ limit: 60 }) },
+        ];
+
+        Promise.allSettled(essentialTasks.map((task) => task.promise)).then((results) => {
+          if (!active) return;
+          const loadErrors = [];
+
+          results.forEach((result, index) => {
+            const task = essentialTasks[index];
+            if (result.status !== 'fulfilled') {
+              loadErrors.push(`${task.label}: ${result.reason?.message || 'falha ao carregar'}`);
+              return;
+            }
+
+            if (task.key === 'onlineQuotes') {
+              setOnlineQuotes(result.value.onlineQuotes);
+              loadedSectionsRef.current.set('onlineQuotes', Date.now());
+            }
+            if (task.key === 'reminders') {
+              setReminders(result.value.reminders);
+              loadedSectionsRef.current.set('reminders', Date.now());
+            }
+            if (task.key === 'uploadAudits') {
+              setUploadAudits(result.value.audits);
+              loadedSectionsRef.current.set('uploadAudits', Date.now());
+            }
+          });
+
+          if (loadErrors.length) setAppError(`Alguns dados essenciais não carregaram: ${loadErrors.join(' | ')}`);
+        });
       })
       .catch((error) => {
         if (!active) return;
@@ -3193,13 +3249,6 @@ export function App() {
             if (!active) return;
             setOnlineQuotes(result.onlineQuotes);
             markLoaded();
-          }
-          if (isSupabaseConfigured) {
-            unsubscribe = subscribeToOnlineQuoteChanges(({ eventType, onlineQuote, oldId }) => {
-              setOnlineQuotes((current) =>
-                syncCollection(current, eventType, onlineQuote, oldId, sortOnlineQuotes, cacheOnlineQuotes),
-              );
-            });
           }
           return;
         }
@@ -3360,11 +3409,6 @@ export function App() {
             setReminders(result.reminders);
             markLoaded();
           }
-          if (isSupabaseConfigured) {
-            unsubscribe = subscribeToReminderChanges(({ eventType, reminder, oldId }) => {
-              setReminders((current) => syncCollection(current, eventType, reminder, oldId, sortReminders, cacheReminders));
-            });
-          }
           return;
         }
 
@@ -3386,11 +3430,12 @@ export function App() {
         }
 
         if ((activeView === 'audit' || activeView === 'users') && isMasterUser) {
-          if (shouldReload) {
+          const auditLoadedAt = loadedSectionsRef.current.get('auditFull') || 0;
+          if (Date.now() - auditLoadedAt > 5 * 60 * 1000) {
             const result = await loadUploadAudits();
             if (!active) return;
             setUploadAudits(result.audits);
-            markLoaded();
+            loadedSectionsRef.current.set('auditFull', Date.now());
           }
         }
       } catch (error) {
