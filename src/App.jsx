@@ -227,6 +227,7 @@ import {
 } from './services/dashboardRepository';
 
 const sellers = ['Elton', 'Bruno', 'Stephanie'];
+const quoteBranches = ['Matriz', 'Campinas'];
 const billingSellers = ['Bruno', 'Elton', 'Stephanie'];
 const trackingAllowedSellerCodes = new Set(['000022', '000036', '000063']);
 const rotaxQuoteGroupCodes = new Set(['9002', '9007', '9017']);
@@ -490,6 +491,7 @@ const initialForm = {
   clientName: '',
   phone: '',
   quoteValue: '',
+  branch: '',
   paymentTerms: '',
   quoteDate: getTodayInputValue(),
   seller: 'Elton',
@@ -512,6 +514,7 @@ const initialQuoteEditForm = {
   clientName: '',
   phone: '',
   quoteValue: '',
+  branch: '',
   paymentTerms: '',
   quoteDate: getTodayInputValue(),
   seller: 'Elton',
@@ -713,6 +716,13 @@ function normalizeUploadIdentifier(value) {
 
 function normalizeUploadGroupCode(value) {
   return normalizeUploadIdentifier(value).replace(/\D/g, '');
+}
+
+function getQuoteBranchFromUploadValue(value) {
+  const code = normalizeUploadIdentifier(value).replace(/\D/g, '').padStart(2, '0');
+  if (code === '01') return 'Matriz';
+  if (code === '06') return 'Campinas';
+  return '';
 }
 
 function normalizeClientCodePart(value, length) {
@@ -1057,6 +1067,7 @@ async function parseQuotesUploadFile(file) {
     orderNumber: headers.indexOf('pedidovenda'),
     quoteDate: findCustomerUploadColumn(headers, ['DT Emissao', 'DT Emissão', 'Data Cotacao', 'Data Cotação'], -1),
     groupCode: headers.indexOf('grupo'),
+    branch: headers.indexOf('filial'),
   };
 
   const requiredColumnIndexes = [
@@ -1089,6 +1100,7 @@ async function parseQuotesUploadFile(file) {
       clientName: normalizeUploadValue(row[columnIndex.clientName]),
       orderNumber: '',
       seller: getSellerFromUploadCode(row[columnIndex.seller]),
+      branch: columnIndex.branch >= 0 ? getQuoteBranchFromUploadValue(row[columnIndex.branch]) : '',
       totalValue: 0,
       rotaxValue: 0,
       groupCodes: [],
@@ -1101,6 +1113,7 @@ async function parseQuotesUploadFile(file) {
     current.clientName = current.clientName || normalizeUploadValue(row[columnIndex.clientName]);
     current.clientCode = current.clientCode || normalizeUploadClientCode(row[columnIndex.clientCode]);
     current.seller = current.seller || getSellerFromUploadCode(row[columnIndex.seller]);
+    current.branch = current.branch || (columnIndex.branch >= 0 ? getQuoteBranchFromUploadValue(row[columnIndex.branch]) : '');
     current.orderNumber = current.orderNumber || normalizeUploadOrderNumber(row[columnIndex.orderNumber]);
     current.quoteDate = current.quoteDate || rowQuoteDate;
     if (groupCode && !current.groupCodes.includes(groupCode)) current.groupCodes.push(groupCode);
@@ -2856,7 +2869,7 @@ export function App() {
   const [regularizationEditForm, setRegularizationEditForm] = useState(initialRegularizationEditForm);
   const [regularizationEditErrors, setRegularizationEditErrors] = useState({});
   const [selectedSellers, setSelectedSellers] = useState([]);
-  const [sortByRelevance, setSortByRelevance] = useState(false);
+  const [selectedBranches, setSelectedBranches] = useState([]);
   const [quoteSort, setQuoteSort] = useState({ direction: 'desc', key: '' });
   const [grandpaForm, setGrandpaForm] = useState(initialGrandpaForm);
   const [grandpaErrors, setGrandpaErrors] = useState({});
@@ -3923,6 +3936,7 @@ export function App() {
         return true;
       })
       .filter((quote) => selectedSellers.length === 0 || selectedSellers.includes(quote.seller))
+      .filter((quote) => selectedBranches.length === 0 || selectedBranches.includes(quote.branch))
       .filter((quote) => {
         if (!query) return true;
         return normalize(quote.clientName).includes(query) || normalize(quote.quoteNumber).includes(query) || normalize(quote.clientCode).includes(query);
@@ -3939,14 +3953,9 @@ export function App() {
           if (sortResult !== 0) return sortResult * directionFactor;
         }
 
-        if (sortByRelevance) {
-          const relevanceDiff = getQuoteInterestStars(b) - getQuoteInterestStars(a);
-          if (relevanceDiff !== 0) return relevanceDiff;
-        }
-
         return new Date(b.createdAt) - new Date(a.createdAt);
       });
-  }, [activeTab, now, quoteSort, quotes, searchTerm, selectedSellers, sortByRelevance]);
+  }, [activeTab, now, quoteSort, quotes, searchTerm, selectedBranches, selectedSellers]);
 
   const visibleTrackingEntries = useMemo(
     () => {
@@ -4670,6 +4679,7 @@ export function App() {
         clientName: form.clientName.trim(),
         phone: form.phone.trim(),
         quoteValue: form.quoteValue.trim(),
+        branch: form.branch,
         paymentTerms: form.paymentTerms.trim(),
         quoteDate: form.quoteDate,
         seller: form.seller,
@@ -4720,6 +4730,7 @@ export function App() {
       clientName: form.clientName.trim(),
       phone: form.phone.trim(),
       quoteValue: form.quoteValue.trim(),
+      branch: form.branch,
       paymentTerms: form.paymentTerms.trim(),
       quoteDate: form.quoteDate,
       seller: form.seller,
@@ -4813,6 +4824,7 @@ export function App() {
         if (row.clientCode && existingQuote.clientCode !== row.clientCode) changes.clientCode = row.clientCode;
         if (shouldUpdateClientName) changes.clientName = row.clientName;
         if (row.quoteDate && existingQuote.quoteDate !== row.quoteDate) changes.quoteDate = row.quoteDate;
+        if (row.branch && existingQuote.branch !== row.branch) changes.branch = row.branch;
 
         if (isClosedUpload) {
           const existingTrackingEntry = trackingEntries.find((entry) => entry.quoteId === existingQuote.id);
@@ -4880,6 +4892,7 @@ export function App() {
           clientCode: row.clientCode || '',
           clientName: row.clientName,
           quoteValue: formattedTotalValue,
+          branch: row.branch || '',
           paymentTerms: '',
           quoteDate: row.quoteDate || getTodayInputValue(),
           seller: row.seller,
@@ -4988,6 +5001,11 @@ export function App() {
           );
         }
 
+        if (row.branch && existingQuote.branch !== row.branch) {
+          changes.branch = row.branch;
+          historyEvents.push(buildQuoteHistoryEvent('updated', 'Filial atualizada pelo upload', { branch: row.branch }, changedAt));
+        }
+
         if (isClosedUpload) {
           const existingTrackingEntry = trackingEntries.find((entry) => entry.quoteId === existingQuote.id);
           changes.status = 'fechada';
@@ -5059,6 +5077,7 @@ export function App() {
           clientCode: row.clientCode || '',
           clientName: row.clientName,
           quoteValue: formattedTotalValue,
+          branch: row.branch || '',
           paymentTerms: '',
           quoteDate: row.quoteDate || getTodayInputValue(),
           seller: row.seller,
@@ -6892,6 +6911,7 @@ export function App() {
       clientName: quote.clientName,
       phone: quote.phone || '',
       quoteValue: quote.quoteValue || '',
+      branch: quote.branch || '',
       paymentTerms: quote.paymentTerms || '',
       quoteDate: quote.quoteDate,
       seller: quote.seller,
@@ -6951,6 +6971,7 @@ export function App() {
       clientName: quoteEditForm.clientName.trim(),
       phone: quoteEditForm.phone.trim(),
       quoteValue: quoteEditForm.quoteValue.trim(),
+      branch: quoteEditForm.branch,
       paymentTerms: quoteEditForm.paymentTerms.trim(),
       quoteDate: quoteEditForm.quoteDate,
       seller: quoteEditForm.seller,
@@ -7239,6 +7260,16 @@ export function App() {
 
   function changeSellerFilter(value) {
     setSelectedSellers(value ? [value] : []);
+  }
+
+  function toggleBranchFilter(branch) {
+    setSelectedBranches((current) =>
+      current.includes(branch) ? current.filter((selectedBranch) => selectedBranch !== branch) : [...current, branch],
+    );
+  }
+
+  function changeBranchFilter(value) {
+    setSelectedBranches(value ? [value] : []);
   }
 
   function changeQuoteSort(key) {
@@ -7994,13 +8025,14 @@ export function App() {
           quoteSort={quoteSort}
           expandedQuoteIds={expandedQuoteIds}
           searchTerm={searchTerm}
+          selectedBranches={selectedBranches}
           selectedSellers={selectedSellers}
-          sortByRelevance={sortByRelevance}
           setActiveTab={setActiveTab}
           setActiveView={setActiveView}
           setSearchTerm={setSearchTerm}
-          setSortByRelevance={setSortByRelevance}
+          onChangeBranchFilter={changeBranchFilter}
           onChangeSellerFilter={changeSellerFilter}
+          onToggleBranchFilter={toggleBranchFilter}
           onToggleSellerFilter={toggleSellerFilter}
           onToggleQuoteDetails={toggleQuoteDetails}
           hideQuoteForm={useSideMenu}
@@ -10366,13 +10398,14 @@ function QuotesWorkspace({
   quoteSort,
   expandedQuoteIds,
   searchTerm,
+  selectedBranches,
   selectedSellers,
-  sortByRelevance,
   setActiveTab,
   setActiveView,
   setSearchTerm,
-  setSortByRelevance,
+  onChangeBranchFilter,
   onChangeSellerFilter,
+  onToggleBranchFilter,
   onToggleSellerFilter,
   onToggleQuoteDetails,
   hideQuoteForm,
@@ -10466,6 +10499,18 @@ function QuotesWorkspace({
             onChange={(event) => onUpdateForm('quoteValue', event.target.value)}
             placeholder="R$ 0,00"
           />
+        </label>
+
+        <label>
+          Filial
+          <select value={form.branch} onChange={(event) => onUpdateForm('branch', event.target.value)}>
+            <option value="">Sem filial</option>
+            {quoteBranches.map((branch) => (
+              <option key={branch} value={branch}>
+                {branch}
+              </option>
+            ))}
+          </select>
         </label>
 
         <label>
@@ -10606,13 +10651,16 @@ function QuotesWorkspace({
                 ))}
               </select>
             </label>
-            <label className="checkbox-label compact-checkbox relevance-filter simple-relevance-filter">
-              <input
-                type="checkbox"
-                checked={sortByRelevance}
-                onChange={(event) => setSortByRelevance(event.target.checked)}
-              />
-              Relevância
+            <label>
+              Filial
+              <select value={selectedBranches[0] || ''} onChange={(event) => onChangeBranchFilter(event.target.value)}>
+                <option value="">Todas Filiais</option>
+                {quoteBranches.map((branch) => (
+                  <option key={branch} value={branch}>
+                    {branch}
+                  </option>
+                ))}
+              </select>
             </label>
           </div>
         ) : (
@@ -10652,14 +10700,26 @@ function QuotesWorkspace({
                     {seller}
                   </label>
                 ))}
-                <label className="checkbox-label compact-checkbox relevance-filter">
+              </div>
+              <div className="seller-filter branch-filter" aria-label="Filtro por filial">
+                <label className="checkbox-label compact-checkbox">
                   <input
                     type="checkbox"
-                    checked={sortByRelevance}
-                    onChange={(event) => setSortByRelevance(event.target.checked)}
+                    checked={selectedBranches.length === 0}
+                    onChange={() => onChangeBranchFilter('')}
                   />
-                  Relevância
+                  Todas Filiais
                 </label>
+                {quoteBranches.map((branch) => (
+                  <label className="checkbox-label compact-checkbox" key={branch}>
+                    <input
+                      type="checkbox"
+                      checked={selectedBranches.includes(branch)}
+                      onChange={() => onToggleBranchFilter(branch)}
+                    />
+                    {branch}
+                  </label>
+                ))}
               </div>
             </div>
           </>
@@ -10694,6 +10754,7 @@ function QuotesWorkspace({
                     <span>{getSortDirectionLabel('date')}</span>
                   </button>
                 </th>
+                <th>Filial</th>
                 <th>Vendedor</th>
                 <th>Follow-up</th>
                 <th>Ações</th>
@@ -10751,6 +10812,7 @@ function QuotesWorkspace({
                       <td>{quote.clientName}</td>
                       <td>{quote.quoteValue || '—'}</td>
                       <td>{formatDate(`${quote.quoteDate}T12:00:00`)}</td>
+                      <td>{quote.branch || '-'}</td>
                       <td>{quote.seller}</td>
                       <td>
                         <div className="due-cell">
@@ -10880,7 +10942,7 @@ function QuotesWorkspace({
                     </tr>
                     {showCloseDetails && detailsExpanded && (
                       <tr className="closed-details-row">
-                        <td colSpan="8">
+                        <td colSpan="10">
                           <div className="closed-details">
                             <span>
                               <b>Nº pedido</b>
@@ -10927,7 +10989,7 @@ function QuotesWorkspace({
                     )}
                     {!showCloseDetails && detailsExpanded && (
                       <tr className="closed-details-row quote-notes-row">
-                        <td colSpan="8">
+                        <td colSpan="10">
                           <div className="closed-details quote-notes-details">
                             <span>
                               <b>Obs. cotação</b>
@@ -13961,6 +14023,7 @@ const activityEntityLabels = {
 
 const activityFieldLabels = {
   archived_at: 'arquivamento',
+  branch: 'filial',
   carrier: 'transportadora',
   client_name: 'cliente',
   close_details: 'dados do pedido',
@@ -16237,6 +16300,18 @@ function QuoteEditModal({ errors, form, onCancel, onSubmit, onUpdate }) {
             onChange={(event) => onUpdate('quoteValue', event.target.value)}
             placeholder="R$ 0,00"
           />
+        </label>
+
+        <label>
+          Filial
+          <select value={form.branch} onChange={(event) => onUpdate('branch', event.target.value)}>
+            <option value="">Sem filial</option>
+            {quoteBranches.map((branch) => (
+              <option key={branch} value={branch}>
+                {branch}
+              </option>
+            ))}
+          </select>
         </label>
 
         <div className="form-pair">

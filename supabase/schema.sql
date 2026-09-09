@@ -5,6 +5,7 @@ create table if not exists public.quotes (
   client_name text not null,
   phone text,
   quote_value text,
+  branch text check (branch in ('Matriz', 'Campinas')),
   group_codes text,
   rotax_value numeric not null default 0,
   payment_terms text,
@@ -738,6 +739,7 @@ alter table public.quotes add column if not exists notes text;
 alter table public.quotes add column if not exists is_interest boolean not null default false;
 alter table public.quotes add column if not exists phone text;
 alter table public.quotes add column if not exists quote_value text;
+alter table public.quotes add column if not exists branch text;
 alter table public.quotes add column if not exists group_codes text;
 alter table public.quotes add column if not exists rotax_value numeric not null default 0;
 alter table public.quotes add column if not exists loss_reason jsonb;
@@ -847,6 +849,8 @@ alter table public.quotes drop constraint if exists quotes_follow_up_amount_chec
 alter table public.quotes add constraint quotes_follow_up_amount_check check (follow_up_amount > 0);
 alter table public.quotes drop constraint if exists quotes_follow_up_unit_check;
 alter table public.quotes add constraint quotes_follow_up_unit_check check (follow_up_unit in ('days', 'hours', 'minutes'));
+alter table public.quotes drop constraint if exists quotes_branch_check;
+alter table public.quotes add constraint quotes_branch_check check (branch in ('Matriz', 'Campinas'));
 alter table public.online_quotes drop constraint if exists online_quotes_status_check;
 alter table public.online_quotes add constraint online_quotes_status_check check (status in ('nova', 'em-analise', 'finalizada'));
 

@@ -1547,7 +1547,7 @@ small {
 .simple-filters {
   display: grid;
   gap: 10px;
-  grid-template-columns: minmax(180px, 1.1fr) minmax(150px, 0.7fr);
+  grid-template-columns: minmax(180px, 1.1fr) repeat(2, minmax(150px, 0.7fr));
   margin-bottom: 12px;
 }
 
@@ -1596,15 +1596,10 @@ small {
   padding-left: 14px;
 }
 
-.relevance-filter {
+.branch-filter {
   border-left: 1px solid #d9e0e7;
   margin-left: 2px;
   padding-left: 12px;
-}
-
-.simple-relevance-filter {
-  align-self: end;
-  min-height: 46px;
 }
 
 .compact-checkbox {
@@ -2260,7 +2255,7 @@ table {
 }
 
 .quote-table {
-  min-width: 980px;
+  min-width: 1060px;
 }
 
 .quote-table th:nth-child(3),
@@ -2268,13 +2263,18 @@ table {
   width: 116px;
 }
 
-.quote-table th:nth-child(8),
-.quote-table td:nth-child(8) {
-  width: 168px;
+.quote-table th:nth-child(7),
+.quote-table td:nth-child(7) {
+  width: 110px;
 }
 
 .quote-table th:nth-child(9),
 .quote-table td:nth-child(9) {
+  width: 168px;
+}
+
+.quote-table th:nth-child(10),
+.quote-table td:nth-child(10) {
   width: 170px;
 }
 
