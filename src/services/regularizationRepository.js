@@ -91,26 +91,68 @@ function shouldRepairAccumulatedValue(existingEntry, uploadEntry) {
   );
 }
 
-function mergeLocalRegularizationEntries(existingEntries, uploadRows, now) {
+function getRegularizationUpsertChanges(existingEntry, uploadEntry, now) {
+  const nextStatus = existingEntry.status === 'signed' ? 'priority_not_sent' : existingEntry.status;
+  const nextEntry = {
+    ...existingEntry,
+    accumulatedValue: uploadEntry.accumulatedValue,
+    clientCode: uploadEntry.clientCode,
+    clientName: uploadEntry.clientName,
+    commercialEmail: uploadEntry.commercialEmail,
+    contractEmail: uploadEntry.contractEmail,
+    invoiceEmail: uploadEntry.invoiceEmail,
+    mobile: uploadEntry.mobile,
+    phone: uploadEntry.phone,
+    seller: uploadEntry.seller,
+    status: nextStatus,
+    storeCode: uploadEntry.storeCode,
+  };
+  const changed = [
+    'accumulatedValue',
+    'clientCode',
+    'clientName',
+    'commercialEmail',
+    'contractEmail',
+    'invoiceEmail',
+    'mobile',
+    'phone',
+    'seller',
+    'status',
+    'storeCode',
+  ].some((key) => existingEntry[key] !== nextEntry[key]);
+
+  return changed ? { ...nextEntry, updatedAt: now } : existingEntry;
+}
+
+function mergeLocalRegularizationEntries(existingEntries, uploadRows, now, options = {}) {
+  const finalizeMissingSellers = new Set(options.finalizeMissingSellers || []);
   const existingByKey = new Map(existingEntries.map((entry) => [entry.rowKey, entry]));
   const uploadByKey = new Map(uploadRows.map((entry) => [entry.rowKey, entry]));
   const newEntries = uploadRows
     .filter((entry) => !existingByKey.has(entry.rowKey))
     .map((entry) => ({ ...entry, createdAt: now, updatedAt: now }));
-  const repairedEntries = existingEntries.map((entry) => {
+  const mergedExistingEntries = existingEntries.map((entry) => {
     const uploadEntry = uploadByKey.get(entry.rowKey);
-    if (!shouldRepairAccumulatedValue(entry, uploadEntry)) return entry;
-    return { ...entry, accumulatedValue: uploadEntry.accumulatedValue, updatedAt: now };
+    if (uploadEntry) return getRegularizationUpsertChanges(entry, uploadEntry, now);
+    if (finalizeMissingSellers.has(entry.seller) && entry.status !== 'signed') {
+      return { ...entry, status: 'signed', updatedAt: now };
+    }
+    return entry;
   });
-  const repairedCount = repairedEntries.filter((entry, index) => entry !== existingEntries[index]).length;
-  const entries = sortRegularizationEntries([...repairedEntries, ...newEntries]);
+  const changedExistingCount = mergedExistingEntries.filter((entry, index) => entry !== existingEntries[index]).length;
+  const finalizedMissingCount = mergedExistingEntries.filter(
+    (entry, index) => entry !== existingEntries[index] && entry.status === 'signed' && existingEntries[index]?.status !== 'signed',
+  ).length;
+  const entries = sortRegularizationEntries([...mergedExistingEntries, ...newEntries]);
   saveLocalEntries(entries);
 
   return {
     entries,
+    finalizedMissingCount,
     insertedCount: newEntries.length,
-    repairedCount,
+    repairedCount: 0,
     skippedCount: uploadRows.length - newEntries.length,
+    updatedCount: changedExistingCount - finalizedMissingCount,
   };
 }
 
@@ -136,45 +178,62 @@ export async function loadRegularizationEntries() {
   return { entries, mode: 'supabase' };
 }
 
-export async function mergeRegularizationEntries(uploadRows) {
+export async function mergeRegularizationEntries(uploadRows, options = {}) {
   const now = new Date().toISOString();
+  const finalizeMissingSellers = new Set(options.finalizeMissingSellers || []);
 
   if (!supabase) {
-    return mergeLocalRegularizationEntries(loadLocalEntries(), uploadRows, now);
+    return mergeLocalRegularizationEntries(loadLocalEntries(), uploadRows, now, options);
   }
 
   const { data: existingData, error: existingError } = await supabase.from('regularization_entries').select('*');
   if (existingError) {
     if (!isMissingTableError(existingError)) throw existingError;
-    return mergeLocalRegularizationEntries(loadLocalEntries(), uploadRows, now);
+    return mergeLocalRegularizationEntries(loadLocalEntries(), uploadRows, now, options);
   }
 
   const existingEntries = (existingData || []).map(toRegularizationEntry);
   const existingByKey = new Map(existingEntries.map((entry) => [entry.rowKey, entry]));
+  const uploadByKey = new Map(uploadRows.map((entry) => [entry.rowKey, entry]));
   const newEntries = uploadRows
     .filter((entry) => !existingByKey.has(entry.rowKey))
     .map((entry) => ({ ...entry, createdAt: now, updatedAt: now }));
-  const repairRows = uploadRows.filter((entry) =>
-    shouldRepairAccumulatedValue(existingByKey.get(entry.rowKey), entry),
+  const updateRows = uploadRows
+    .filter((entry) => existingByKey.has(entry.rowKey))
+    .map((entry) => getRegularizationUpsertChanges(existingByKey.get(entry.rowKey), entry, now))
+    .filter((entry) => entry !== existingByKey.get(entry.rowKey));
+  const finalizeRows = existingEntries.filter(
+    (entry) => finalizeMissingSellers.has(entry.seller) && entry.status !== 'signed' && !uploadByKey.has(entry.rowKey),
   );
 
-  if (newEntries.length === 0 && repairRows.length === 0) {
+  if (newEntries.length === 0 && updateRows.length === 0 && finalizeRows.length === 0) {
     const entries = sortRegularizationEntries(existingEntries);
     saveLocalEntries(entries);
-    return { entries, insertedCount: 0, repairedCount: 0, skippedCount: uploadRows.length };
+    return { entries, finalizedMissingCount: 0, insertedCount: 0, repairedCount: 0, skippedCount: uploadRows.length, updatedCount: 0 };
   }
 
-  const repairedEntries = [];
-  for (const row of repairRows) {
-    const existingEntry = existingByKey.get(row.rowKey);
+  const updatedEntries = [];
+  for (const row of updateRows) {
     const { data, error } = await supabase
       .from('regularization_entries')
-      .update(toRow({ accumulatedValue: row.accumulatedValue, updatedAt: now }))
-      .eq('id', existingEntry.id)
+      .update(toRow(row))
+      .eq('id', row.id)
       .select('*')
       .single();
     if (error) throw error;
-    repairedEntries.push(toRegularizationEntry(data));
+    updatedEntries.push(toRegularizationEntry(data));
+  }
+
+  const finalizedEntries = [];
+  for (const row of finalizeRows) {
+    const { data, error } = await supabase
+      .from('regularization_entries')
+      .update(toRow({ status: 'signed', updatedAt: now }))
+      .eq('id', row.id)
+      .select('*')
+      .single();
+    if (error) throw error;
+    finalizedEntries.push(toRegularizationEntry(data));
   }
 
   let savedEntries = [];
@@ -187,17 +246,19 @@ export async function mergeRegularizationEntries(uploadRows) {
     savedEntries = (data || []).map(toRegularizationEntry);
   }
 
-  const repairedById = new Map(repairedEntries.map((entry) => [entry.id, entry]));
+  const changedById = new Map([...updatedEntries, ...finalizedEntries].map((entry) => [entry.id, entry]));
   const entries = sortRegularizationEntries([
-    ...existingEntries.map((entry) => repairedById.get(entry.id) || entry),
+    ...existingEntries.map((entry) => changedById.get(entry.id) || entry),
     ...savedEntries,
   ]);
   saveLocalEntries(entries);
   return {
     entries,
+    finalizedMissingCount: finalizedEntries.length,
     insertedCount: savedEntries.length,
-    repairedCount: repairedEntries.length,
+    repairedCount: 0,
     skippedCount: uploadRows.length - savedEntries.length,
+    updatedCount: updatedEntries.length,
   };
 }
 

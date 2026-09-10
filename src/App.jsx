@@ -231,7 +231,16 @@ const quoteBranches = ['Matriz', 'Campinas'];
 const billingSellers = ['Bruno', 'Elton', 'Stephanie'];
 const trackingAllowedSellerCodes = new Set(['000022', '000036', '000063']);
 const rotaxQuoteGroupCodes = new Set(['9002', '9007', '9017']);
-const regularizationAllowedSellers = new Set(['BRUNO SCOTTON', 'ELTON']);
+const regularizationSellerCodeMap = {
+  '000022': 'BRUNO SCOTTON',
+  '000036': 'ELTON',
+};
+const regularizationSellerFilters = [
+  { value: 'BRUNO SCOTTON', label: 'Bruno' },
+  { value: 'ELTON', label: 'Elton' },
+  { value: '', label: 'Todos' },
+];
+const regularizationAllowedSellers = new Set(Object.values(regularizationSellerCodeMap));
 const regularizationStatuses = [
   { value: 'priority_not_sent', label: 'prioridade - não enviado', color: 'yellow' },
   { value: 'sent', label: 'enviado ao cliente', color: 'blue' },
@@ -1353,6 +1362,15 @@ function formatRegularizationPhone(dddValue, phoneValue) {
   return ddd ? `${ddd}-${phone}` : phone;
 }
 
+function findOptionalUploadColumn(headers, names) {
+  return names.map((name) => normalizeUploadHeader(name)).find((name) => headers.includes(name));
+}
+
+function getOptionalUploadColumn(headers, names) {
+  const normalizedName = findOptionalUploadColumn(headers, names);
+  return normalizedName ? headers.indexOf(normalizedName) : -1;
+}
+
 function getRequiredUploadColumn(headers, name, label) {
   const index = headers.indexOf(name);
   if (index < 0) throw new Error(`Nao encontrei a coluna ${label} na planilha.`);
@@ -1369,6 +1387,17 @@ function getXmlText(node) {
 }
 
 async function readRegularizationSheetRows(file) {
+  try {
+    const firstSheetRows = await readSheet(file, 1);
+    const firstSheetHasRegularizationHeader = firstSheetRows.some((row) => {
+      const headers = row.map(normalizeUploadHeader);
+      return headers.includes('codigo') && headers.includes('nome') && headers.includes('codvendedor');
+    });
+    if (firstSheetHasRegularizationHeader) return firstSheetRows;
+  } catch {
+    // Mantem compatibilidade com o leitor XML usado no modelo antigo.
+  }
+
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const sharedStringsXml = await zip.file('xl/sharedStrings.xml')?.async('text');
   const parser = new DOMParser();
@@ -1404,11 +1433,16 @@ async function parseRegularizationUploadFile(file) {
   const rows = await readRegularizationSheetRows(file);
   const headerIndex = rows.findIndex((row) => {
     const headers = row.map(normalizeUploadHeader);
-    return headers.includes('codigo') && headers.includes('nome') && headers.includes('valoracumulado') && headers.includes('vendedor');
+    return (
+      headers.includes('codigo') &&
+      headers.includes('nome') &&
+      (headers.includes('valoracumulado') || headers.includes('valoracumuladopendente')) &&
+      (headers.includes('vendedor') || headers.includes('codvendedor'))
+    );
   });
 
   if (headerIndex === -1) {
-    throw new Error('Nao encontrei Codigo, Nome, Valor Acumulado e Vendedor na aba de clientes irregulares.');
+    throw new Error('Nao encontrei Codigo, Nome, Valor Acumulado e Vendedor na planilha de regularizacao.');
   }
 
   const headers = rows[headerIndex].map(normalizeUploadHeader);
@@ -1416,20 +1450,27 @@ async function parseRegularizationUploadFile(file) {
     clientCode: getRequiredUploadColumn(headers, 'codigo', 'Codigo'),
     storeCode: getRequiredUploadColumn(headers, 'loja', 'Loja'),
     clientName: getRequiredUploadColumn(headers, 'nome', 'Nome'),
-    accumulatedValue: getRequiredUploadColumn(headers, 'valoracumulado', 'Valor Acumulado'),
-    ddd: getRequiredUploadColumn(headers, 'ddd', 'DDD'),
+    accumulatedValue:
+      getOptionalUploadColumn(headers, ['Valor_Acumulado Pendente', 'Valor Acumulado Pendente', 'Valor_Acumulado\nPendente']) >= 0
+        ? getOptionalUploadColumn(headers, ['Valor_Acumulado Pendente', 'Valor Acumulado Pendente', 'Valor_Acumulado\nPendente'])
+        : getRequiredUploadColumn(headers, 'valoracumulado', 'Valor Acumulado'),
+    ddd: getOptionalUploadColumn(headers, ['DDD']),
     phone: getRequiredUploadColumn(headers, 'telefone', 'Telefone'),
     mobile: getRequiredUploadColumn(headers, 'celular', 'Celular'),
-    invoiceEmail: getRequiredUploadColumn(headers, 'emailnfe', 'E-mail Nfe'),
-    contractEmail: getRequiredUploadColumn(headers, 'emailcontr', 'E-mail Contr'),
-    commercialEmail: getRequiredUploadColumn(headers, 'emailcomer', 'E-mail Comer'),
-    seller: getRequiredUploadColumn(headers, 'vendedor', 'Vendedor'),
+    invoiceEmail: getOptionalUploadColumn(headers, ['E-mail Nfe', 'Email Nfe', 'Email']),
+    contractEmail: getOptionalUploadColumn(headers, ['E-mail Contr', 'Email Contr']),
+    commercialEmail: getOptionalUploadColumn(headers, ['E-mail Comer', 'Email Comer']),
+    sellerCode: getOptionalUploadColumn(headers, ['Cod_Vendedor', 'Cod Vendedor']),
+    seller: getOptionalUploadColumn(headers, ['Vendedor']),
+    status: getOptionalUploadColumn(headers, ['Status']),
   };
   const entriesByKey = new Map();
 
   for (const row of rows.slice(headerIndex + 1)) {
-    const seller = normalizeUploadText(row[columnIndex.seller]);
+    const sellerCode = columnIndex.sellerCode >= 0 ? normalizeClientCodePart(row[columnIndex.sellerCode], 6) : '';
+    const seller = regularizationSellerCodeMap[sellerCode] || (columnIndex.seller >= 0 ? normalizeUploadText(row[columnIndex.seller]) : '');
     if (!regularizationAllowedSellers.has(seller)) continue;
+    if (columnIndex.status >= 0 && normalizeUploadText(row[columnIndex.status]) !== 'PENDENTE') continue;
 
     const clientCode = normalizeClientCodePart(row[columnIndex.clientCode], 6);
     const storeCode = normalizeClientCodePart(row[columnIndex.storeCode], 2);
@@ -1444,11 +1485,11 @@ async function parseRegularizationUploadFile(file) {
       storeCode,
       clientName,
       accumulatedValue: parseRegularizationUploadCurrency(row[columnIndex.accumulatedValue]),
-      phone: formatRegularizationPhone(row[columnIndex.ddd], row[columnIndex.phone]),
-      mobile: formatRegularizationPhone(row[columnIndex.ddd], row[columnIndex.mobile]),
-      invoiceEmail: normalizeUploadValue(row[columnIndex.invoiceEmail]),
-      contractEmail: normalizeUploadValue(row[columnIndex.contractEmail]),
-      commercialEmail: normalizeUploadValue(row[columnIndex.commercialEmail]),
+      phone: formatRegularizationPhone(columnIndex.ddd >= 0 ? row[columnIndex.ddd] : '', row[columnIndex.phone]),
+      mobile: formatRegularizationPhone(columnIndex.ddd >= 0 ? row[columnIndex.ddd] : '', row[columnIndex.mobile]),
+      invoiceEmail: columnIndex.invoiceEmail >= 0 ? normalizeUploadValue(row[columnIndex.invoiceEmail]) : '',
+      contractEmail: columnIndex.contractEmail >= 0 ? normalizeUploadValue(row[columnIndex.contractEmail]) : '',
+      commercialEmail: columnIndex.commercialEmail >= 0 ? normalizeUploadValue(row[columnIndex.commercialEmail]) : '',
       seller,
       status: 'priority_not_sent',
     });
@@ -1456,7 +1497,10 @@ async function parseRegularizationUploadFile(file) {
 
   const entries = [...entriesByKey.values()];
   if (entries.length === 0) throw new Error('Nenhum cliente dos vendedores Bruno Scotton ou Elton foi encontrado.');
-  return entries;
+  return {
+    entries,
+    sellerScope: [...new Set(entries.map((entry) => entry.seller).filter(Boolean))],
+  };
 }
 
 function normalizeCustomerKey(value) {
@@ -2863,6 +2907,7 @@ export function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [trackingSearchTerm, setTrackingSearchTerm] = useState('');
   const [regularizationSearchTerm, setRegularizationSearchTerm] = useState('');
+  const [regularizationSellerFilter, setRegularizationSellerFilter] = useState('');
   const [regularizationSortDirection, setRegularizationSortDirection] = useState('desc');
   const [activeRegularizationTab, setActiveRegularizationTab] = useState('open');
   const [regularizationEditModal, setRegularizationEditModal] = useState(null);
@@ -4004,13 +4049,14 @@ export function App() {
 
     return regularizationEntries
       .filter((entry) => (activeRegularizationTab === 'finalized' ? entry.status === 'signed' : entry.status !== 'signed'))
+      .filter((entry) => !regularizationSellerFilter || entry.seller === regularizationSellerFilter)
       .filter((entry) => !query || normalize(entry.clientName).includes(query))
       .sort((a, b) => {
         const valueDiff = (Number(a.accumulatedValue) || 0) - (Number(b.accumulatedValue) || 0);
         if (valueDiff !== 0) return valueDiff * directionFactor;
         return (a.clientName || '').localeCompare(b.clientName || '', 'pt-BR');
       });
-  }, [activeRegularizationTab, regularizationEntries, regularizationSearchTerm, regularizationSortDirection]);
+  }, [activeRegularizationTab, regularizationEntries, regularizationSearchTerm, regularizationSellerFilter, regularizationSortDirection]);
 
   const correiosTrackingCandidates = useMemo(
     () => trackingEntries.filter(isCorreiosTrackingCandidate),
@@ -5330,20 +5376,22 @@ export function App() {
 
     setIsUploadingRegularization(true);
     try {
-      const parsedEntries = await parseRegularizationUploadFile(file);
-      const result = await mergeRegularizationEntries(parsedEntries);
+      const { entries: parsedEntries, sellerScope } = await parseRegularizationUploadFile(file);
+      const result = await mergeRegularizationEntries(parsedEntries, { finalizeMissingSellers: sellerScope });
       setRegularizationEntries(result.entries);
       if (!options.keepView) setActiveView('regularization');
       await registerUploadAudit('regularization', file.name, {
         corrigidos: result.repairedCount,
+        finalizados: result.finalizedMissingCount,
         novos: result.insertedCount,
         preservados: result.skippedCount,
+        atualizados: result.updatedCount,
+        vendedores: sellerScope.join(', '),
       });
-      const repairedMessage = result.repairedCount
-        ? `, ${result.repairedCount} valor(es) corrigido(s)`
-        : '';
+      const updatedMessage = result.updatedCount ? `, ${result.updatedCount} atualizado(s)` : '';
+      const finalizedMessage = result.finalizedMissingCount ? `, ${result.finalizedMissingCount} finalizado(s)` : '';
       setAppError(
-        `Regularização importada: ${result.insertedCount} novo(s), ${result.skippedCount} já existente(s) preservado(s)${repairedMessage}.`,
+        `Regularização importada: ${result.insertedCount} novo(s), ${result.skippedCount} preservado(s)${updatedMessage}${finalizedMessage}.`,
       );
       return true;
     } catch (error) {
@@ -8089,6 +8137,8 @@ export function App() {
           searchTerm={regularizationSearchTerm}
           setActiveTab={setActiveRegularizationTab}
           setSearchTerm={setRegularizationSearchTerm}
+          sellerFilter={regularizationSellerFilter}
+          setSellerFilter={setRegularizationSellerFilter}
           sortDirection={regularizationSortDirection}
         />
       ) : activeView === 'customers' ? (
@@ -15720,6 +15770,8 @@ function RegularizationWorkspace({
   searchTerm,
   setActiveTab,
   setSearchTerm,
+  sellerFilter,
+  setSellerFilter,
   sortDirection,
 }) {
   const tableWrapRef = useRef(null);
@@ -15839,6 +15891,19 @@ function RegularizationWorkspace({
           <div className={`regularization-status-card ${status.color}`} key={status.value}>
             {status.label}
           </div>
+        ))}
+      </div>
+
+      <div className="regularization-seller-filter" aria-label="Filtro por vendedor">
+        {regularizationSellerFilters.map((seller) => (
+          <label className="checkbox-label compact-checkbox" key={seller.label}>
+            <input
+              type="checkbox"
+              checked={sellerFilter === seller.value}
+              onChange={() => setSellerFilter(sellerFilter === seller.value ? '' : seller.value)}
+            />
+            {seller.label}
+          </label>
         ))}
       </div>
 
