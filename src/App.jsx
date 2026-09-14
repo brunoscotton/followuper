@@ -2915,6 +2915,7 @@ export function App() {
   const [regularizationEditErrors, setRegularizationEditErrors] = useState({});
   const [selectedSellers, setSelectedSellers] = useState([]);
   const [selectedBranches, setSelectedBranches] = useState([]);
+  const [selectedTrackingBranches, setSelectedTrackingBranches] = useState([]);
   const [quoteSort, setQuoteSort] = useState({ direction: 'desc', key: '' });
   const [grandpaForm, setGrandpaForm] = useState(initialGrandpaForm);
   const [grandpaErrors, setGrandpaErrors] = useState({});
@@ -4005,9 +4006,24 @@ export function App() {
   const visibleTrackingEntries = useMemo(
     () => {
       const query = normalize(trackingSearchTerm);
+      const quotesById = new Map(quotes.map((quote) => [quote.id, quote]));
+      const quotesByNumber = new Map(quotes.map((quote) => [normalizeUploadQuoteNumber(quote.quoteNumber), quote]));
+      const quotesByOrderNumber = new Map(
+        quotes
+          .filter((quote) => quote.closeDetails?.orderNumber)
+          .map((quote) => [normalizeTrackingCorrelationKey(quote.closeDetails.orderNumber), quote]),
+      );
 
       return trackingEntries
         .filter((entry) => entry.status === activeTrackingTab)
+        .filter((entry) => {
+          if (selectedTrackingBranches.length === 0) return true;
+          const relatedQuote =
+            (entry.quoteId ? quotesById.get(entry.quoteId) : null) ||
+            quotesByNumber.get(normalizeUploadQuoteNumber(entry.quoteNumber)) ||
+            quotesByOrderNumber.get(normalizeTrackingCorrelationKey(entry.orderNumber));
+          return selectedTrackingBranches.includes(relatedQuote?.branch);
+        })
         .filter((entry) => {
           if (!query) return true;
           const customer = customers.find((item) => normalize(item.clientName || '') === normalize(entry.clientName || ''));
@@ -4031,7 +4047,7 @@ export function App() {
           ].some((value) => normalize(value || '').includes(query));
         });
     },
-    [activeTrackingTab, customers, trackingEntries, trackingSearchTerm],
+    [activeTrackingTab, customers, quotes, selectedTrackingBranches, trackingEntries, trackingSearchTerm],
   );
 
   const regularizationMetrics = useMemo(
@@ -7320,6 +7336,16 @@ export function App() {
     setSelectedBranches(value ? [value] : []);
   }
 
+  function toggleTrackingBranchFilter(branch) {
+    setSelectedTrackingBranches((current) =>
+      current.includes(branch) ? current.filter((selectedBranch) => selectedBranch !== branch) : [...current, branch],
+    );
+  }
+
+  function changeTrackingBranchFilter(value) {
+    setSelectedTrackingBranches(value ? [value] : []);
+  }
+
   function changeQuoteSort(key) {
     const defaultDirection = key === 'quoteNumber' ? 'asc' : 'desc';
     setQuoteSort((current) => {
@@ -8083,6 +8109,7 @@ export function App() {
           onToggleBranchFilter={toggleBranchFilter}
           onToggleSellerFilter={toggleSellerFilter}
           onToggleQuoteDetails={toggleQuoteDetails}
+          trackingEntries={trackingEntries}
           hideQuoteForm={useSideMenu}
           visibleQuotes={visibleQuotes}
         />
@@ -8112,11 +8139,14 @@ export function App() {
           onUploadCarriers={() => shippingCarrierUploadInputRef.current?.click()}
           onOpenTrackingCompleteUpload={() => setTrackingCompleteUploadModalOpen(true)}
           onUploadTrackingSheet={() => trackingSheetUploadInputRef.current?.click()}
+          selectedBranches={selectedTrackingBranches}
           setActiveTrackingTab={setActiveTrackingTab}
           searchTerm={trackingSearchTerm}
           setSearchTerm={setTrackingSearchTerm}
+          onChangeBranchFilter={changeTrackingBranchFilter}
           shippingCarrierMeta={shippingCarrierMeta}
           shippingCarriers={shippingCarriers}
+          onToggleBranchFilter={toggleTrackingBranchFilter}
           onToggleDetails={(id) =>
             setExpandedTrackingEntryIds((current) =>
               current.includes(id) ? current.filter((entryId) => entryId !== id) : [...current, id],
@@ -10458,6 +10488,7 @@ function QuotesWorkspace({
   onToggleBranchFilter,
   onToggleSellerFilter,
   onToggleQuoteDetails,
+  trackingEntries,
   hideQuoteForm,
   visibleQuotes,
 }) {
@@ -10500,6 +10531,16 @@ function QuotesWorkspace({
   function getSortDirectionLabel(key) {
     if (quoteSort.key !== key) return '';
     return quoteSort.direction === 'asc' ? 'Asc' : 'Desc';
+  }
+
+  function getQuoteInvoiceNumber(quote) {
+    if (!isClosed(quote)) return '';
+    const orderKey = normalizeTrackingCorrelationKey(quote.closeDetails?.orderNumber);
+    const trackingEntry = trackingEntries.find((entry) => {
+      if (entry.quoteId && entry.quoteId === quote.id) return true;
+      return orderKey && normalizeTrackingCorrelationKey(entry.orderNumber) === orderKey;
+    });
+    return trackingEntry?.invoiceNumber || quote.closeDetails?.invoiceNumber || '';
   }
 
   return (
@@ -10806,6 +10847,7 @@ function QuotesWorkspace({
                 </th>
                 <th>Filial</th>
                 <th>Vendedor</th>
+                <th>Nota Fiscal</th>
                 <th>Follow-up</th>
                 <th>Ações</th>
               </tr>
@@ -10864,6 +10906,7 @@ function QuotesWorkspace({
                       <td>{formatDate(`${quote.quoteDate}T12:00:00`)}</td>
                       <td>{quote.branch || '-'}</td>
                       <td>{quote.seller}</td>
+                      <td>{getQuoteInvoiceNumber(quote) || '-'}</td>
                       <td>
                         <div className="due-cell">
                           {isClosed(quote) || isArchived(quote) ? (
@@ -10992,11 +11035,15 @@ function QuotesWorkspace({
                     </tr>
                     {showCloseDetails && detailsExpanded && (
                       <tr className="closed-details-row">
-                        <td colSpan="10">
+                        <td colSpan="11">
                           <div className="closed-details">
                             <span>
                               <b>Nº pedido</b>
                               {quote.closeDetails.orderNumber}
+                            </span>
+                            <span>
+                              <b>Nota fiscal</b>
+                              {getQuoteInvoiceNumber(quote) || '—'}
                             </span>
                             <span>
                               <b>Pagamento acordado</b>
@@ -11039,7 +11086,7 @@ function QuotesWorkspace({
                     )}
                     {!showCloseDetails && detailsExpanded && (
                       <tr className="closed-details-row quote-notes-row">
-                        <td colSpan="10">
+                        <td colSpan="11">
                           <div className="closed-details quote-notes-details">
                             <span>
                               <b>Obs. cotação</b>
@@ -15392,11 +15439,14 @@ function TrackingWorkspace({
   onToggleDetails,
   onUploadCarriers,
   onUploadTrackingSheet,
+  selectedBranches,
   searchTerm,
   setActiveTrackingTab,
   setSearchTerm,
+  onChangeBranchFilter,
   shippingCarrierMeta = {},
   shippingCarriers = [],
+  onToggleBranchFilter,
 }) {
   const tableWrapRef = useRef(null);
   const tableRef = useRef(null);
@@ -15532,6 +15582,27 @@ function TrackingWorkspace({
         <Truck size={16} />
         <span>{carrierUploadLabel}</span>
         {lastUploadLabel && <span className="last-upload-inline">{lastUploadLabel}</span>}
+      </div>
+
+      <div className="tracking-branch-filter" aria-label="Filtro por filial">
+        <label className="checkbox-label compact-checkbox">
+          <input
+            type="checkbox"
+            checked={selectedBranches.length === 0}
+            onChange={() => onChangeBranchFilter('')}
+          />
+          Todas Filiais
+        </label>
+        {quoteBranches.map((branch) => (
+          <label className="checkbox-label compact-checkbox" key={branch}>
+            <input
+              type="checkbox"
+              checked={selectedBranches.includes(branch)}
+              onChange={() => onToggleBranchFilter(branch)}
+            />
+            {branch}
+          </label>
+        ))}
       </div>
 
       <div className="tabs tracking-tabs" role="tablist" aria-label="Status dos rastreios">
