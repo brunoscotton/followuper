@@ -1286,6 +1286,7 @@ function buildTrackingUpdatesFromRows(rows, shippingCarriers = [], options = {})
       carriers: [],
       clientCode,
       freightValue: 0,
+      hasFreightValue: false,
       invoiceIssueDates: [],
       invoiceNumbers: [],
       orderNumber: options.groupBy === 'order' ? rowOrderNumber : '',
@@ -1305,7 +1306,11 @@ function buildTrackingUpdatesFromRows(rows, shippingCarriers = [], options = {})
     if (trackingCode && !current.trackingCodes.includes(trackingCode)) current.trackingCodes.push(trackingCode);
     if (carrierCode && !current.carrierCodes.includes(carrierCode)) current.carrierCodes.push(carrierCode);
     if (carrier?.name && !current.carriers.includes(carrier.name)) current.carriers.push(carrier.name);
-    current.freightValue = Math.round((current.freightValue + parseUploadCurrency(row[columnIndex.freightValue])) * 100) / 100;
+    const freightValue = row[columnIndex.freightValue];
+    if (normalizeUploadValue(freightValue) !== '') {
+      current.hasFreightValue = true;
+      current.freightValue = Math.round((current.freightValue + parseUploadCurrency(freightValue)) * 100) / 100;
+    }
 
     grouped.set(key, current);
   }
@@ -1321,7 +1326,7 @@ function buildTrackingUpdatesFromRows(rows, shippingCarriers = [], options = {})
       carrier: item.carriers.join(' / '),
       carrierCode: item.carrierCodes.join(' / '),
       clientCode: item.clientCode,
-      freightValue: item.freightValue ? formatUploadCurrency(item.freightValue) : '',
+      freightValue: item.hasFreightValue ? formatUploadCurrency(item.freightValue) : '',
       invoiceIssueDate: item.invoiceIssueDates.join(' / '),
       invoiceNumber: item.invoiceNumbers.join(' / '),
       orderNumber: item.orderNumber || '',
@@ -5273,6 +5278,10 @@ export function App() {
   }
 
   async function applyTrackingUpdates(trackingUpdates, options = {}) {
+    // Uploads can run before the tracking tab loads, or after another session edits a record.
+    // Use the fetched snapshot directly; setting React state does not refresh this closure.
+    const { entries: latestEntries } = await loadTrackingEntries();
+    setTrackingEntries(latestEntries);
     const matchMode = options.matchMode || 'client';
     const updatesByClientCode = new Map(trackingUpdates.map((item) => [normalizeClientCodeKey(item.clientCode), item]));
     const updatesByOrderNumber = new Map(
@@ -5280,7 +5289,7 @@ export function App() {
         .filter((item) => normalizeTrackingCorrelationKey(item.orderNumber))
         .map((item) => [normalizeTrackingCorrelationKey(item.orderNumber), item]),
     );
-    const eligibleEntries = trackingEntries.filter((entry) => entry.status !== 'Finalizado');
+    const eligibleEntries = latestEntries.filter((entry) => entry.status !== 'Finalizado');
     const matchedUpdates = new Set();
     let updatedCount = 0;
 
@@ -5319,12 +5328,20 @@ export function App() {
     };
   }
 
+  async function loadTrackingUploadCarriers() {
+    const result = await loadShippingCarriers();
+    setShippingCarriers(result.carriers);
+    setShippingCarrierMeta(result.meta || {});
+    return result.carriers;
+  }
+
   async function uploadTrackingSheetFile(file, options = {}) {
     if (!file) return;
 
     setIsUploadingTrackingSheet(true);
     try {
-      const trackingUpdates = await parseTrackingUploadFile(file, shippingCarriers);
+      const latestCarriers = await loadTrackingUploadCarriers();
+      const trackingUpdates = await parseTrackingUploadFile(file, latestCarriers);
       const result = await applyTrackingUpdates(trackingUpdates, { matchMode: 'client' });
       await registerUploadAudit('tracking-simple', file.name, {
         atualizados: result.updatedCount,
@@ -5358,7 +5375,8 @@ export function App() {
 
     setIsUploadingTrackingSheet(true);
     try {
-      const result = await parseTrackingCompleteUploadFiles(first, second, shippingCarriers);
+      const latestCarriers = await loadTrackingUploadCarriers();
+      const result = await parseTrackingCompleteUploadFiles(first, second, latestCarriers);
       const updateResult = await applyTrackingUpdates(result.updates, { matchMode: 'order' });
       setTrackingCompleteUploadModalOpen(false);
       setTrackingCompleteUploadFiles(initialTrackingCompleteUploadFiles);
