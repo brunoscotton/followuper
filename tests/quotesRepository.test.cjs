@@ -74,3 +74,30 @@ test('batch save maps closed orders and enforces maximum batch size', async () =
   assert.equal(result[0].closeDetails.orderNumber, '102312');
   await assert.rejects(context.saveQuotesBatch(Array(101).fill({ id: '1' })), /100/);
 });
+
+test('automatic updates share a maximum of four requests, including after failures', async () => {
+  let active = 0;
+  let peak = 0;
+  let completed = 0;
+  const context = vm.createContext({
+    localStorage: { getItem: () => '[]', setItem: () => {} },
+    supabase: { from: () => ({ update: changes => ({ eq: (_, id) => ({ select: () => ({ single: async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+      completed++;
+      if (id === 'bad') return { error: new Error('Failed to fetch') };
+      return { data: { id, ...changes } };
+    } }) }) }) }) },
+  });
+  vm.runInContext(source, context);
+  const results = await Promise.allSettled(Array.from({ length: 450 }, (_, index) =>
+    context.updateQuote(index === 10 ? 'bad' : String(index), { archivedAt: '2026-12-08' })));
+  assert.equal(peak, 4);
+  assert.equal(completed, 450);
+  assert.equal(active, 0);
+  assert.equal(results.filter(result => result.status === 'rejected').length, 1);
+  assert.equal(results.at(-1).value.id, '449');
+  assert.equal((await context.updateQuote('last', { status: 'fechada' })).status, 'fechada');
+});

@@ -1,6 +1,29 @@
 import { supabase } from './supabaseClient';
 
 const STORAGE_KEY = 'followuper.quotes.v1';
+const MAX_CONCURRENT_QUOTE_WRITES = 4;
+let activeQuoteWrites = 0;
+const pendingQuoteWrites = [];
+
+// Loading the full history can trigger hundreds of automatic archive updates.
+// Share one bounded queue so independent effects cannot flood the browser/network.
+function runQuoteWrite(task) {
+  return new Promise((resolve, reject) => {
+    pendingQuoteWrites.push({ task, resolve, reject });
+    drainQuoteWrites();
+  });
+}
+
+function drainQuoteWrites() {
+  while (activeQuoteWrites < MAX_CONCURRENT_QUOTE_WRITES && pendingQuoteWrites.length) {
+    const { task, resolve, reject } = pendingQuoteWrites.shift();
+    activeQuoteWrites += 1;
+    Promise.resolve().then(task).then(resolve, reject).finally(() => {
+      activeQuoteWrites -= 1;
+      drainQuoteWrites();
+    });
+  }
+}
 
 export const persistenceMode = supabase ? 'supabase' : 'local';
 
@@ -147,19 +170,21 @@ export async function createQuote(quote) {
 }
 
 export async function updateQuote(id, changes) {
-  if (!supabase) {
-    const quotes = loadLocalQuotes().map((quote) => (quote.id === id ? { ...quote, ...changes } : quote));
+  return runQuoteWrite(async () => {
+    if (!supabase) {
+      const quotes = loadLocalQuotes().map((quote) => (quote.id === id ? { ...quote, ...changes } : quote));
+      saveLocalQuotes(sortQuotes(quotes));
+      return quotes.find((quote) => quote.id === id);
+    }
+
+    const { data, error } = await supabase.from('quotes').update(toRow(changes)).eq('id', id).select('*').single();
+    if (error) throw error;
+
+    const savedQuote = toQuote(data);
+    const quotes = loadLocalQuotes().map((quote) => (quote.id === id ? savedQuote : quote));
     saveLocalQuotes(sortQuotes(quotes));
-    return quotes.find((quote) => quote.id === id);
-  }
-
-  const { data, error } = await supabase.from('quotes').update(toRow(changes)).eq('id', id).select('*').single();
-  if (error) throw error;
-
-  const savedQuote = toQuote(data);
-  const quotes = loadLocalQuotes().map((quote) => (quote.id === id ? savedQuote : quote));
-  saveLocalQuotes(sortQuotes(quotes));
-  return savedQuote;
+    return savedQuote;
+  });
 }
 
 export async function deleteQuote(id) {
