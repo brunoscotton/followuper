@@ -13,7 +13,12 @@ function loadLocalQuotes() {
 }
 
 function saveLocalQuotes(quotes) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(quotes));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(quotes));
+  } catch (error) {
+    // In cloud mode the browser cache is optional, never the source of truth.
+    if (!supabase) throw error;
+  }
 }
 
 export function cacheQuotes(quotes) {
@@ -94,12 +99,36 @@ export async function loadQuotes() {
     return { quotes: sortQuotes(loadLocalQuotes()), mode: 'local' };
   }
 
-  const { data, error } = await supabase.from('quotes').select('*').order('created_at', { ascending: false });
-  if (error) throw error;
-
-  const remoteQuotes = data.map(toQuote);
+  const rows = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase.from('quotes').select('*')
+      .order('created_at', { ascending: false }).order('id', { ascending: false })
+      .range(offset, offset + 499);
+    if (error) throw error;
+    if (!data?.length) break;
+    rows.push(...data);
+    offset += data.length;
+  }
+  const remoteQuotes = [...new Map(rows.map(row => [row.id, toQuote(row)])).values()];
   saveLocalQuotes(remoteQuotes);
   return { quotes: remoteQuotes, mode: 'supabase' };
+}
+
+// Bounded batches for historical recovery. Existing IDs are reused on retries.
+export async function saveQuotesBatch(quotes) {
+  if (!quotes.length) return [];
+  if (quotes.length > 100) throw new Error('Importe no máximo 100 cotações por lote.');
+  let savedQuotes = quotes;
+  if (supabase) {
+    const { data, error } = await supabase.from('quotes').upsert(quotes.map(toRow), { onConflict: 'id' }).select('*');
+    if (error) throw error;
+    if (data?.length !== quotes.length) throw new Error('O banco não retornou todos os registros do lote. Recarregue antes de tentar novamente.');
+    savedQuotes = data.map(toQuote);
+  }
+  const savedIds = new Set(savedQuotes.map(quote => quote.id));
+  saveLocalQuotes(sortQuotes([...savedQuotes, ...loadLocalQuotes().filter(quote => !savedIds.has(quote.id))]));
+  return savedQuotes;
 }
 
 export async function createQuote(quote) {

@@ -48,6 +48,7 @@ import { getCurrentSession, onAuthChange, signIn, signOut } from './services/aut
 import {
   cacheQuotes,
   createQuote,
+  saveQuotesBatch,
   deleteQuote,
   loadQuotes as loadStoredQuotes,
   persistenceMode,
@@ -920,6 +921,7 @@ function getDashboardMonthKey(dateValue = new Date()) {
 
 function getQuoteDashboardMonthKey(quote) {
   if (isClosed(quote)) {
+    if (quote.closeDetails?.historicalImport && !quote.closeDetails.closedAt) return quote.quoteDate?.slice(0, 7) || '';
     return getDashboardMonthKey(quote.closeDetails?.closedAt || quote.statusUpdatedAt || quote.createdAt);
   }
   if (quote.quoteDate && /^\d{4}-\d{2}/.test(quote.quoteDate)) return quote.quoteDate.slice(0, 7);
@@ -1056,14 +1058,22 @@ function formatUploadPhoneWithDdd(dddValue, phoneValue) {
 }
 
 async function parseQuotesUploadFile(file) {
-  const rows = await readSheet(file, 2);
-  const headerIndex = rows.findIndex((row) => {
+  const findHeader = (rows) => rows.findIndex((row) => {
     const headers = row.map(normalizeUploadHeader);
     return headers.includes('numeroit') && headers.includes('vlrtotal');
   });
-
+  let rows = await readSheet(file, 1);
+  let headerIndex = findHeader(rows);
   if (headerIndex === -1) {
-    throw new Error('Nao encontrei o cabecalho na segunda aba da planilha.');
+    try {
+      rows = await readSheet(file, 2);
+      headerIndex = findHeader(rows);
+    } catch {
+      throw new Error('Não encontrei a tabela de cotações na primeira ou segunda aba da planilha.');
+    }
+  }
+  if (headerIndex === -1) {
+    throw new Error('Não encontrei Numero It e Vlr.Total na planilha.');
   }
 
   const headers = rows[headerIndex].map(normalizeUploadHeader);
@@ -2598,6 +2608,50 @@ function shouldAutoArchiveQuote(quote, now) {
   return archiveAfter <= now;
 }
 
+function buildHistoricalQuote(row, existingQuote) {
+  const importedAt = new Date().toISOString();
+  const referenceDate = `${row.quoteDate}T12:00:00`;
+  const totalValue = formatUploadCurrency(row.totalValue);
+  const quote = {
+    ...(existingQuote || {}),
+    id: existingQuote?.id || crypto.randomUUID(),
+    quoteNumber: row.quoteNumber,
+    clientCode: row.clientCode || existingQuote?.clientCode || '',
+    clientName: row.clientName,
+    seller: row.seller,
+    quoteDate: row.quoteDate,
+    branch: row.branch || existingQuote?.branch || '',
+    quoteValue: totalValue,
+    groupCodes: row.hasGroupData ? (row.groupCodes || []).join(' / ') : (existingQuote?.groupCodes || ''),
+    rotaxValue: row.hasGroupData ? Number(row.rotaxValue || 0) : Number(existingQuote?.rotaxValue || 0),
+    isInterest: existingQuote?.isInterest || row.totalValue >= 5000,
+    followUpDays: existingQuote?.followUpDays || 1,
+    followUpAmount: existingQuote?.followUpAmount || 1,
+    followUpUnit: existingQuote?.followUpUnit || 'days',
+    followUpStartedAt: existingQuote?.followUpStartedAt || referenceDate,
+    createdAt: existingQuote?.createdAt || referenceDate,
+    statusUpdatedAt: existingQuote?.status === 'fechada' ? (existingQuote.statusUpdatedAt || referenceDate) : referenceDate,
+    status: 'fechada',
+    archivedAt: '',
+    lossReason: undefined,
+    closeDetails: {
+      ...(existingQuote?.closeDetails || {}),
+      orderNumber: row.orderNumber,
+      totalValue,
+      rotaxValue: row.hasGroupData ? Number(row.rotaxValue || 0) : Number(existingQuote?.closeDetails?.rotaxValue || 0),
+      // The export contains issue date, not the actual closing timestamp.
+      closedAt: existingQuote?.closeDetails?.closedAt || '',
+      historicalImport: true,
+    },
+  };
+  const history = existingQuote?.history || [];
+  quote.history = history.some(event => event.type === 'historical-import') ? history : [
+    ...history,
+    buildQuoteHistoryEvent('historical-import', 'Pedido recuperado para consulta histórica', { orderNumber: row.orderNumber }, importedAt),
+  ];
+  return quote;
+}
+
 function buildUploadPreview(importedRows, quotes, ignoredCruzeiroCount, fileName) {
   const existingQuotesByNumber = new Map(
     quotes.map((quote) => [normalizeUploadQuoteNumber(quote.quoteNumber), quote]),
@@ -2889,6 +2943,8 @@ export function App() {
   const [isUploadingRegularization, setIsUploadingRegularization] = useState(false);
   const [isLoadingCustomers, setIsLoadingCustomers] = useState(false);
   const [uploadPreview, setUploadPreview] = useState(null);
+  const [quotesUploadProgress, setQuotesUploadProgress] = useState(null);
+  const quotesUploadRunningRef = useRef(false);
   const [customerSearchTerm, setCustomerSearchTerm] = useState('');
   const deferredCustomerSearchTerm = useDeferredValue(customerSearchTerm);
   const [customersLoaded, setCustomersLoaded] = useState(false);
@@ -3990,7 +4046,7 @@ export function App() {
       .filter((quote) => selectedBranches.length === 0 || selectedBranches.includes(quote.branch))
       .filter((quote) => {
         if (!query) return true;
-        return normalize(quote.clientName).includes(query) || normalize(quote.quoteNumber).includes(query) || normalize(quote.clientCode).includes(query);
+        return normalize(quote.clientName).includes(query) || normalize(quote.quoteNumber).includes(query) || normalize(quote.clientCode).includes(query) || normalize(quote.closeDetails?.orderNumber || '').includes(query);
       })
       .sort((a, b) => {
         if (quoteSort.key) {
@@ -4844,161 +4900,19 @@ export function App() {
     try {
       const { ignoredCruzeiroCount, rows: importedRows } = await parseQuotesUploadFile(file);
       if (importedRows.length === 0) {
-        throw new Error('Nenhum orçamento válido foi encontrado na segunda aba da planilha.');
+        throw new Error('Nenhum orçamento válido foi encontrado na planilha.');
       }
 
-      setUploadPreview(buildUploadPreview(importedRows, quotes, ignoredCruzeiroCount, file.name));
+      const { quotes: latestQuotes } = await loadStoredQuotes();
+      setQuotes(latestQuotes);
+      setUploadPreview({
+        ...buildUploadPreview(importedRows, latestQuotes, ignoredCruzeiroCount, file.name),
+        allImportedRows: importedRows,
+        historicalOnly: false,
+      });
       setAppError('');
       return true;
 
-      const existingQuotesByNumber = new Map(
-        quotes.map((quote) => [normalizeUploadQuoteNumber(quote.quoteNumber), quote]),
-      );
-      const existingQuoteNumbers = new Set(existingQuotesByNumber.keys());
-      const existingRows = importedRows.filter((row) => existingQuoteNumbers.has(row.quoteNumber));
-      const newRows = importedRows.filter((row) => !existingQuoteNumbers.has(row.quoteNumber));
-
-      if (newRows.length === 0 && existingRows.length === 0) {
-        setAppError('Upload concluído: todos os orçamentos da planilha já existem no FollowUper.');
-        return;
-      }
-
-      const savedQuotes = [];
-      const updatedQuotes = [];
-      let closedCount = 0;
-
-      for (const row of existingRows) {
-        const existingQuote = existingQuotesByNumber.get(row.quoteNumber);
-        if (!existingQuote) continue;
-
-        const closedAt = new Date().toISOString();
-        const formattedTotalValue = formatUploadCurrency(row.totalValue);
-        const formattedGroupCodes = (row.groupCodes || []).join(' / ');
-        const hasGroupData = row.hasGroupData === true;
-        const rotaxValue = Number(row.rotaxValue || 0);
-        const isClosedUpload = Boolean(row.orderNumber);
-        const hasUploadClientName = row.clientName && !isFinalClientName(row.clientName);
-        const shouldUpdateClientName = hasUploadClientName && (isFinalClientName(existingQuote.clientName) || existingQuote.clientName !== row.clientName);
-        const changes = {
-          archivedAt: isManuallyArchived(existingQuote) ? existingQuote.archivedAt : '',
-          quoteValue: formattedTotalValue,
-          isInterest: existingQuote.isInterest || row.totalValue >= 5000,
-        };
-        if (hasGroupData) {
-          changes.groupCodes = formattedGroupCodes;
-          changes.rotaxValue = rotaxValue;
-        }
-        if (row.clientCode && existingQuote.clientCode !== row.clientCode) changes.clientCode = row.clientCode;
-        if (shouldUpdateClientName) changes.clientName = row.clientName;
-        if (row.quoteDate && existingQuote.quoteDate !== row.quoteDate) changes.quoteDate = row.quoteDate;
-        if (row.branch && existingQuote.branch !== row.branch) changes.branch = row.branch;
-
-        if (isClosedUpload) {
-          const existingTrackingEntry = trackingEntries.find((entry) => entry.quoteId === existingQuote.id);
-          changes.status = 'fechada';
-          changes.statusUpdatedAt = existingQuote.status === 'fechada' ? existingQuote.statusUpdatedAt || closedAt : closedAt;
-          changes.closeDetails = {
-            orderNumber: row.orderNumber,
-            agreedPaymentTerms: existingQuote.closeDetails?.agreedPaymentTerms || '',
-            carrier:
-              existingTrackingEntry?.carrier ||
-              existingQuote.closeDetails?.carrier ||
-              existingQuote.closeDetails?.freight ||
-              '',
-            totalValue: formattedTotalValue,
-            ...(hasGroupData ? { rotaxValue } : {}),
-            notes: existingQuote.closeDetails?.notes || '',
-            closedAt: existingQuote.closeDetails?.closedAt || closedAt,
-          };
-        } else if (existingQuote.status === 'fechada' || existingQuote.closeDetails) {
-          changes.status = 'sem-resposta';
-          changes.statusUpdatedAt = closedAt;
-          changes.closeDetails = undefined;
-        }
-
-        const hasChanges = Object.entries(changes).some(([key, value]) => {
-          if (key === 'closeDetails') return JSON.stringify(existingQuote.closeDetails || null) !== JSON.stringify(value || null);
-          return existingQuote[key] !== value;
-        });
-
-        if (!hasChanges) {
-          continue;
-        }
-
-        const savedQuote = await updateQuote(existingQuote.id, changes);
-        updatedQuotes.push(savedQuote);
-
-        if (isClosedUpload && savedQuote.closeDetails) {
-          if (existingQuote.status !== 'fechada') closedCount += 1;
-          await ensureTrackingEntry(savedQuote, savedQuote.closeDetails);
-          await ensureCustomerFromClosedQuote(savedQuote, savedQuote.closeDetails);
-        }
-      }
-
-      for (const row of newRows) {
-        const createdAt = new Date().toISOString();
-        const isClosedUpload = Boolean(row.orderNumber);
-        const formattedTotalValue = formatUploadCurrency(row.totalValue);
-        const formattedGroupCodes = (row.groupCodes || []).join(' / ');
-        const hasGroupData = row.hasGroupData === true;
-        const rotaxValue = Number(row.rotaxValue || 0);
-        const closeDetails = isClosedUpload
-          ? {
-              orderNumber: row.orderNumber,
-              agreedPaymentTerms: '',
-              carrier: '',
-              totalValue: formattedTotalValue,
-              ...(hasGroupData ? { rotaxValue } : {}),
-              notes: '',
-              closedAt: createdAt,
-            }
-          : undefined;
-        const nextQuote = {
-          id: crypto.randomUUID(),
-          quoteNumber: row.quoteNumber,
-          clientCode: row.clientCode || '',
-          clientName: row.clientName,
-          quoteValue: formattedTotalValue,
-          branch: row.branch || '',
-          paymentTerms: '',
-          quoteDate: row.quoteDate || getTodayInputValue(),
-          seller: row.seller,
-          notes: '',
-          isInterest: row.totalValue >= 5000,
-          followUpDays: 1,
-          followUpAmount: 1,
-          followUpUnit: 'days',
-          followUpStartedAt: createdAt,
-          status: isClosedUpload ? 'fechada' : 'sem-resposta',
-          createdAt,
-          statusUpdatedAt: createdAt,
-          archivedAt: '',
-          closeDetails,
-        };
-
-        const savedQuote = await createQuote(nextQuote);
-        savedQuotes.push(savedQuote);
-        existingQuoteNumbers.add(normalizeUploadQuoteNumber(savedQuote.quoteNumber));
-
-        if (isClosedUpload && savedQuote.closeDetails) {
-          closedCount += 1;
-          await ensureTrackingEntry(savedQuote, savedQuote.closeDetails);
-          await ensureCustomerFromClosedQuote(savedQuote, savedQuote.closeDetails);
-        }
-      }
-
-      setQuotes((current) => {
-        const changedQuotes = [...savedQuotes, ...updatedQuotes];
-        return [
-          ...changedQuotes,
-          ...current.filter((quote) => !changedQuotes.some((saved) => saved.id === quote.id)),
-        ];
-      });
-      setActiveView('quotes');
-      setActiveTab('abertas');
-      setAppError(
-        `Upload concluído: ${savedQuotes.length} orçamento(s) novo(s), ${updatedQuotes.length} atualizado(s) e ${closedCount} finalizado(s).`,
-      );
     } catch (error) {
       setAppError(error.message || 'Não foi possível importar a planilha.');
       if (options.rethrow) throw error;
@@ -5009,13 +4923,19 @@ export function App() {
   }
 
   async function confirmQuotesUpload() {
-    if (!uploadPreview) return;
-
+    if (!uploadPreview || quotesUploadRunningRef.current) return;
+    quotesUploadRunningRef.current = true;
     setIsUploadingQuotes(true);
 
     try {
+      if (uploadPreview.historicalOnly) {
+        await confirmHistoricalQuotesUpload();
+        return;
+      }
       const importedRows = uploadPreview.importedRows;
-      const existingQuotesByNumber = new Map(quotes.map((quote) => [normalizeUploadQuoteNumber(quote.quoteNumber), quote]));
+      const { quotes: latestQuotes } = await loadStoredQuotes();
+      setQuotes(latestQuotes);
+      const existingQuotesByNumber = new Map(latestQuotes.map((quote) => [normalizeUploadQuoteNumber(quote.quoteNumber), quote]));
       const existingQuoteNumbers = new Set(existingQuotesByNumber.keys());
       const existingRows = importedRows.filter((row) => existingQuoteNumbers.has(row.quoteNumber));
       const newRows = importedRows.filter((row) => !existingQuoteNumbers.has(row.quoteNumber));
@@ -5026,6 +4946,8 @@ export function App() {
       for (const row of existingRows) {
         const existingQuote = existingQuotesByNumber.get(row.quoteNumber);
         if (!existingQuote) continue;
+        // An incomplete export must never reopen or erase a confirmed sale.
+        if (isClosed(existingQuote) && !row.orderNumber) continue;
 
         const changedAt = new Date().toISOString();
         const formattedTotalValue = formatUploadCurrency(row.totalValue);
@@ -5037,7 +4959,7 @@ export function App() {
         const shouldUpdateClientName =
           hasUploadClientName && (isFinalClientName(existingQuote.clientName) || existingQuote.clientName !== row.clientName);
         const changes = {
-          archivedAt: isManuallyArchived(existingQuote) ? existingQuote.archivedAt : '',
+          archivedAt: isClosedUpload || isClosed(existingQuote) ? '' : (isManuallyArchived(existingQuote) ? existingQuote.archivedAt : ''),
           quoteValue: formattedTotalValue,
           isInterest: existingQuote.isInterest || row.totalValue >= 5000,
         };
@@ -5078,6 +5000,7 @@ export function App() {
           changes.status = 'fechada';
           changes.statusUpdatedAt = existingQuote.status === 'fechada' ? existingQuote.statusUpdatedAt || changedAt : changedAt;
           changes.closeDetails = {
+            ...(existingQuote.closeDetails || {}),
             orderNumber: row.orderNumber,
             agreedPaymentTerms: existingQuote.closeDetails?.agreedPaymentTerms || '',
             carrier:
@@ -5088,16 +5011,11 @@ export function App() {
             totalValue: formattedTotalValue,
             ...(hasGroupData ? { rotaxValue } : {}),
             notes: existingQuote.closeDetails?.notes || '',
-            closedAt: existingQuote.closeDetails?.closedAt || changedAt,
+            closedAt: existingQuote.closeDetails?.closedAt || (existingQuote.closeDetails?.historicalImport ? '' : changedAt),
           };
           if (existingQuote.status !== 'fechada') {
             historyEvents.push(buildQuoteHistoryEvent('closed', 'Virou pedido pelo upload', { orderNumber: row.orderNumber }, changedAt));
           }
-        } else if (existingQuote.status === 'fechada' || existingQuote.closeDetails) {
-          changes.status = 'sem-resposta';
-          changes.statusUpdatedAt = changedAt;
-          changes.closeDetails = undefined;
-          historyEvents.push(buildQuoteHistoryEvent('status', 'Status voltou para sem resposta pelo upload', {}, changedAt));
         }
 
         if (historyEvents.length) changes.history = appendQuoteHistory(existingQuote, historyEvents);
@@ -5215,11 +5133,56 @@ export function App() {
     } catch (error) {
       setAppError(error.message || 'Nao foi possivel importar a planilha.');
     } finally {
+      quotesUploadRunningRef.current = false;
       setIsUploadingQuotes(false);
+      setQuotesUploadProgress(null);
     }
   }
 
+  function changeQuotesUploadMode(historicalOnly) {
+    if (isUploadingQuotes) return;
+    setUploadPreview((current) => {
+      const rows = historicalOnly ? current.allImportedRows.filter(row => row.orderNumber) : current.allImportedRows;
+      return {
+        ...current,
+        ...buildUploadPreview(rows, quotes, current.ignoredCruzeiroCount, current.fileName),
+        historicalOnly,
+      };
+    });
+  }
+
+  async function confirmHistoricalQuotesUpload() {
+    const importedRows = uploadPreview.importedRows.filter(row => row.orderNumber);
+    if (!importedRows.length) throw new Error('Não há pedidos fechados neste arquivo.');
+    if (importedRows.some(row => !row.quoteDate)) {
+      throw new Error('A recuperação histórica exige DT Emissão em todos os pedidos.');
+    }
+    const { quotes: latestQuotes } = await loadStoredQuotes();
+    const byNumber = new Map(latestQuotes.map(quote => [normalizeUploadQuoteNumber(quote.quoteNumber), quote]));
+    const pending = importedRows.map(row => buildHistoricalQuote(row, byNumber.get(row.quoteNumber)));
+    setQuotes(latestQuotes);
+    let completed = 0;
+    setQuotesUploadProgress({ completed, total: pending.length });
+    try {
+      for (let offset = 0; offset < pending.length; offset += 100) {
+        const saved = await saveQuotesBatch(pending.slice(offset, offset + 100));
+        const savedById = new Map(saved.map(quote => [quote.id, quote]));
+        setQuotes(current => [...saved, ...current.filter(quote => !savedById.has(quote.id))]);
+        completed += saved.length;
+        setQuotesUploadProgress({ completed, total: pending.length });
+      }
+    } catch (error) {
+      throw new Error(`Recuperação interrompida: ${completed} de ${pending.length} pedidos confirmados. Os lotes salvos permanecem no banco. Confirme novamente para retomar sem duplicar. ${error.message || ''}`);
+    }
+    // Historical recovery deliberately does not create tracking entries or sales-today metrics.
+    setUploadPreview(null);
+    setActiveView('quotes');
+    setActiveTab('fechadas');
+    setAppError(`Histórico recuperado: ${completed} pedidos fechados disponíveis para consulta, sem novos rastreios.`);
+  }
+
   function cancelQuotesUploadPreview() {
+    if (quotesUploadRunningRef.current) return;
     setUploadPreview(null);
   }
 
@@ -8431,6 +8394,8 @@ export function App() {
           onCancel={cancelQuotesUploadPreview}
           onConfirm={confirmQuotesUpload}
           preview={uploadPreview}
+          onChangeMode={changeQuotesUploadMode}
+          progress={quotesUploadProgress}
         />
       )}
 
@@ -10514,6 +10479,11 @@ function QuotesWorkspace({
   const tableRef = useRef(null);
   const topScrollRef = useRef(null);
   const [tableScrollWidth, setTableScrollWidth] = useState(0);
+  const [quotePage, setQuotePage] = useState(1);
+  const quotePageCount = Math.max(1, Math.ceil(visibleQuotes.length / 100));
+  const currentQuotePage = Math.min(quotePage, quotePageCount);
+  const pageQuotes = visibleQuotes.slice((currentQuotePage - 1) * 100, currentQuotePage * 100);
+  useEffect(() => { setQuotePage(1); }, [activeTab, searchTerm, selectedBranches, selectedSellers, quoteSort]);
 
   useEffect(() => {
     function updateScrollWidth() {
@@ -10731,7 +10701,7 @@ function QuotesWorkspace({
               <input
                 value={searchTerm}
                 onChange={(event) => setSearchTerm(event.target.value)}
-                placeholder="Buscar por cliente ou Nº cotação"
+                placeholder="Buscar por cliente, Nº cotação ou pedido"
               />
             </label>
           </div>
@@ -10871,7 +10841,7 @@ function QuotesWorkspace({
               </tr>
             </thead>
             <tbody>
-              {visibleQuotes.map((quote) => {
+              {pageQuotes.map((quote) => {
                 const statusMeta = getStatusMeta(quote.status);
                 const dueAt = getFollowUpDueAt(quote);
                 const due = isFollowUpDue(quote, now);
@@ -11127,6 +11097,15 @@ function QuotesWorkspace({
             </tbody>
           </table>
 
+          {visibleQuotes.length > 0 && (
+            <div className="modal-actions" aria-label="Paginação das cotações">
+              <button className="secondary-button" type="button" disabled={currentQuotePage === 1}
+                onClick={() => setQuotePage(currentQuotePage - 1)}>Anterior</button>
+              <span>Página {currentQuotePage} de {quotePageCount} · {visibleQuotes.length} cotações</span>
+              <button className="secondary-button" type="button" disabled={currentQuotePage === quotePageCount}
+                onClick={() => setQuotePage(currentQuotePage + 1)}>Próxima</button>
+            </div>
+          )}
           {visibleQuotes.length === 0 && (
             <div className="empty-state">
               <CheckCircle2 size={28} />
@@ -16244,14 +16223,14 @@ function TrackingCompleteUploadModal({ files, isUploading, onCancel, onSubmit, o
   );
 }
 
-function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview }) {
+function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview, onChangeMode, progress }) {
   const items = [
     ['Novos', preview.summary.novos],
     ['Atualizados', preview.summary.atualizados],
     ['Finalizados', preview.summary.finalizados],
     ['Arquivados', preview.summary.arquivados],
     ['Ignorados', preview.summary.ignorados],
-    ['Cruzeiro do Sul ignorados', preview.summary.cruzeiroIgnorados],
+    ['Itens Cruzeiro do Sul ignorados', preview.summary.cruzeiroIgnorados],
   ];
 
   return (
@@ -16266,6 +16245,17 @@ function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview }) {
             <X size={18} />
           </button>
         </div>
+
+        <label>
+          <input type="checkbox" checked={preview.historicalOnly} disabled={isUploading}
+            onChange={event => onChangeMode(event.target.checked)} />
+          Recuperar histórico: somente pedidos fechados, sem criar rastreios
+        </label>
+        <p>Pedidos fechados permanecem disponíveis para consulta. Cotações abertas continuam com arquivamento automático.</p>
+        {preview.historicalOnly && (
+          <p>A recuperação mantém a exclusão da Cruzeiro do Sul, ignora linhas sem Pedido Venda e usa a data de emissão como referência quando não há data de fechamento registrada.</p>
+        )}
+        {progress && <p role="status">Recuperando {progress.completed} de {progress.total} pedidos…</p>}
 
         <div className="upload-preview-grid">
           {items.map(([label, value]) => (
@@ -16295,7 +16285,7 @@ function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview }) {
           <button className="secondary-button" type="button" onClick={onCancel} disabled={isUploading}>
             Cancelar
           </button>
-          <button className="primary-button" type="button" onClick={onConfirm} disabled={isUploading}>
+          <button className="primary-button" type="button" onClick={onConfirm} disabled={isUploading || preview.importedRows.length === 0}>
             {isUploading ? 'Importando...' : 'Confirmar importacao'}
           </button>
         </div>
