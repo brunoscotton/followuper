@@ -10,7 +10,7 @@ function parser(sheets) {
     if (!sheets[sheet - 1]) throw new Error('Sheet not found');
     return sheets[sheet - 1];
   }});
-  loadFunctions(context, ['parseQuotesUploadFile', 'buildHistoricalQuote', 'shouldAutoArchiveQuote', 'getQuoteDashboardMonthKey', 'selectDashboardQuotes']);
+  loadFunctions(context, ['parseQuotesUploadFile', 'buildHistoricalQuote', 'shouldAutoArchiveQuote', 'getQuoteDashboardMonthKey', 'selectDashboardQuotes', 'shouldDefaultToHistoricalUpload']);
   return context;
 }
 
@@ -111,6 +111,15 @@ test('recovery history still protects monthly totals if close details were subse
   const context = parser([]);
   assert.equal(context.getQuoteDashboardMonthKey({ status: 'fechada', quoteDate: '2025-01-03',
     closeDetails: { closedAt: '2026-12-08' }, history: [{ type: 'historical-import' }] }), '');
+});
+
+test('multi-month closed files default to consultation without tracking; daily and mixed files do not', () => {
+  const context = parser([]);
+  const rows = ['2025-01-03', '2025-02-03', '2026-12-08'].map(quoteDate => ({ quoteDate, orderNumber: '1' }));
+  assert.equal(context.shouldDefaultToHistoricalUpload(rows), true);
+  assert.equal(context.shouldDefaultToHistoricalUpload(rows.slice(0, 1)), false);
+  assert.equal(context.shouldDefaultToHistoricalUpload([...rows, { quoteDate: '2026-12-08', orderNumber: '' }]), false);
+  assert.equal(context.shouldDefaultToHistoricalUpload([]), false);
 });
 
 function importer({ count = 205, failBatch = 0, historical = true, existing = [] } = {}) {

@@ -11,7 +11,8 @@ function loadLocalTrackingEntries() {
 }
 
 function saveLocalTrackingEntries(entries) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(entries)); }
+  catch (error) { if (!supabase) throw error; }
 }
 
 export function cacheTrackingEntries(entries) {
@@ -81,14 +82,17 @@ export async function loadTrackingEntries() {
     return { entries: sortTrackingEntries(loadLocalTrackingEntries()), mode: 'local' };
   }
 
-  const { data, error } = await supabase
-    .from('tracking_entries')
-    .select('*')
-    .order('created_at', { ascending: false });
-
-  if (error) throw error;
-
-  const entries = data.map(toTrackingEntry);
+  const rows = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase.from('tracking_entries').select('*')
+      .order('created_at', { ascending: false }).order('id', { ascending: false }).range(offset, offset + 499);
+    if (error) throw error;
+    if (!data?.length) break;
+    rows.push(...data);
+    offset += data.length;
+  }
+  const entries = [...new Map(rows.map(row => [row.id, toTrackingEntry(row)])).values()];
   saveLocalTrackingEntries(entries);
   return { entries, mode: 'supabase' };
 }
@@ -172,6 +176,23 @@ export async function deleteTrackingEntry(id) {
   if (error) throw error;
 
   saveLocalTrackingEntries(loadLocalTrackingEntries().filter((entry) => entry.id !== id));
+}
+
+// A manual edit after the preview changes updated_at and blocks this deletion.
+export async function deleteUntouchedHistoricalTracking(entry) {
+  if (!supabase) {
+    const current = loadLocalTrackingEntries().find(item => item.id === entry.id);
+    if (!current || JSON.stringify(current) !== JSON.stringify(entry)) return false;
+    saveLocalTrackingEntries(loadLocalTrackingEntries().filter(item => item.id !== entry.id));
+    return true;
+  }
+  const { data, error } = await supabase.from('tracking_entries').delete()
+    .eq('id', entry.id).eq('quote_id', entry.quoteId).eq('updated_at', entry.updatedAt)
+    .eq('status', 'Em andamento').select('id');
+  if (error) throw error;
+  if (!data?.some(row => row.id === entry.id)) return false;
+  saveLocalTrackingEntries(loadLocalTrackingEntries().filter(item => item.id !== entry.id));
+  return true;
 }
 
 export function subscribeToTrackingChanges(onChange) {

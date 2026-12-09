@@ -43,6 +43,7 @@ import {
 import JSZip from 'jszip';
 import React from 'react';
 import { ThemeControl } from './components/ThemeControl';
+import { HistoricalRepairModal } from './components/HistoricalRepairModal';
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { readSheet } from 'read-excel-file/browser';
 import { getCurrentSession, onAuthChange, signIn, signOut } from './services/authRepository';
@@ -2703,6 +2704,11 @@ function buildUploadPreview(importedRows, quotes, ignoredCruzeiroCount, fileName
   };
 }
 
+function shouldDefaultToHistoricalUpload(rows) {
+  const months = new Set(rows.map(row => row.quoteDate?.slice(0, 7)).filter(Boolean));
+  return rows.length > 0 && rows.every(row => row.orderNumber) && months.size >= 3;
+}
+
 function ensureAuditSellerBucket(container, dateKey, seller) {
   if (!container[dateKey]) container[dateKey] = {};
   if (!container[dateKey][seller]) {
@@ -2961,6 +2967,7 @@ export function App() {
   const [isUploadingRegularization, setIsUploadingRegularization] = useState(false);
   const [isLoadingCustomers, setIsLoadingCustomers] = useState(false);
   const [uploadPreview, setUploadPreview] = useState(null);
+  const [historicalRepairRows, setHistoricalRepairRows] = useState(null);
   const [quotesUploadProgress, setQuotesUploadProgress] = useState(null);
   const quotesUploadRunningRef = useRef(false);
   const [customerSearchTerm, setCustomerSearchTerm] = useState('');
@@ -4921,7 +4928,7 @@ export function App() {
       setUploadPreview({
         ...buildUploadPreview(importedRows, latestQuotes, ignoredCruzeiroCount, file.name),
         allImportedRows: importedRows,
-        historicalOnly: false,
+        historicalOnly: shouldDefaultToHistoricalUpload(importedRows),
       });
       setAppError('');
       return true;
@@ -8413,8 +8420,15 @@ export function App() {
           preview={uploadPreview}
           onChangeMode={changeQuotesUploadMode}
           progress={quotesUploadProgress}
+          onRepair={isMasterUser ? () => { setHistoricalRepairRows(uploadPreview.allImportedRows); setUploadPreview(null); } : undefined}
         />
       )}
+
+      {historicalRepairRows && isMasterUser && <HistoricalRepairModal rows={historicalRepairRows}
+        onClose={() => setHistoricalRepairRows(null)}
+        onComplete={({ quotes: repairedQuotes, entries, message }) => {
+          setQuotes(repairedQuotes); setTrackingEntries(entries); setHistoricalRepairRows(null); setAppError(message);
+        }} />}
 
       {customerEditModal && (
         <CustomerEditModal
@@ -16240,7 +16254,7 @@ function TrackingCompleteUploadModal({ files, isUploading, onCancel, onSubmit, o
   );
 }
 
-function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview, onChangeMode, progress }) {
+function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview, onChangeMode, progress, onRepair }) {
   const items = [
     ['Novos', preview.summary.novos],
     ['Atualizados', preview.summary.atualizados],
@@ -16268,9 +16282,9 @@ function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview, onChang
             onChange={event => onChangeMode(event.target.checked)} />
           Recuperar histórico: somente pedidos fechados, sem criar rastreios
         </label>
-        <p>Pedidos fechados permanecem disponíveis para consulta. Cotações abertas continuam com arquivamento automático.</p>
+        <p>Pedidos fechados permanecem disponíveis para consulta. Cotações abertas continuam com arquivamento automático. Arquivos de pedidos fechados com três ou mais meses são abertos no modo histórico por segurança.</p>
         {preview.historicalOnly && (
-          <p>A recuperação mantém a exclusão da Cruzeiro do Sul, ignora linhas sem Pedido Venda e usa a data de emissão como referência quando não há data de fechamento registrada.</p>
+          <p>A recuperação mantém a exclusão da Cruzeiro do Sul, ignora linhas sem Pedido Venda e não soma os pedidos aos indicadores mensais.</p>
         )}
         {progress && <p role="status">Recuperando {progress.completed} de {progress.total} pedidos…</p>}
 
@@ -16299,6 +16313,7 @@ function UploadPreviewModal({ isUploading, onCancel, onConfirm, preview, onChang
         </div>
 
         <div className="modal-actions">
+          {onRepair && <button className="secondary-button" type="button" onClick={onRepair} disabled={isUploading}>Corrigir lote já importado</button>}
           <button className="secondary-button" type="button" onClick={onCancel} disabled={isUploading}>
             Cancelar
           </button>
