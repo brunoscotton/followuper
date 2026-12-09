@@ -46,7 +46,8 @@ export function HistoricalRepairModal({ rows, onClose, onComplete }) {
         setBackedUp(false);
         throw new Error('Os dados mudaram após a análise. Confira a nova prévia e baixe outra cópia. Nada foi alterado.');
       }
-      for (const quote of fresh.quotes) {
+      for (let offset = 0; offset < fresh.quotes.length; offset += 4) {
+        const results = await Promise.allSettled(fresh.quotes.slice(offset, offset + 4).map(async quote => {
         if (!quote.closeDetails?.historicalImport) {
           await updateQuote(quote.id, {
             closeDetails: { ...quote.closeDetails, historicalImport: true },
@@ -58,11 +59,18 @@ export function HistoricalRepairModal({ rows, onClose, onComplete }) {
         }
         classified++;
         setMessage(`Pedidos corrigidos: ${classified}/${fresh.quotes.length}. Rastreios removidos: ${removed}.`);
+        }));
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) throw failed.reason;
       }
-      for (const entry of fresh.removable) {
+      for (let offset = 0; offset < fresh.removable.length; offset += 4) {
+        const results = await Promise.allSettled(fresh.removable.slice(offset, offset + 4).map(async entry => {
         if (await deleteUntouchedHistoricalTracking(entry)) removed++;
         else protectedCount++;
         setMessage(`Pedidos corrigidos: ${classified}. Rastreios removidos: ${removed}/${fresh.removable.length}.`);
+        }));
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) throw failed.reason;
       }
       const [quoteResult, trackingResult] = await Promise.all([loadQuotes(), loadTrackingEntries()]);
       const remaining = buildHistoricalRepairPlan(rows, quoteResult.quotes, trackingResult.entries, day);

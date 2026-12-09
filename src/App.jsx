@@ -3619,7 +3619,7 @@ export function App() {
   }, [dashboardControlLoaded, dashboardPeriod]);
 
   useEffect(() => {
-    if (!dashboardControlLoaded || isLoading || !user) return () => {};
+    if (!dashboardControlLoaded || isLoading || !user || historicalRepairRows) return () => {};
 
     let active = true;
     const timer = window.setTimeout(async () => {
@@ -3646,7 +3646,7 @@ export function App() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [currentDashboardMonthKey, dashboardControlLoaded, isLoading, quotes, user]);
+  }, [currentDashboardMonthKey, dashboardControlLoaded, isLoading, quotes, user, historicalRepairRows]);
 
   useEffect(() => {
     let active = true;
