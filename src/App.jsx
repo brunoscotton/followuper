@@ -920,13 +920,30 @@ function getDashboardMonthKey(dateValue = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function isHistoricalQuote(quote) {
+  return quote.closeDetails?.historicalImport === true ||
+    (Array.isArray(quote.history) && quote.history.some(event => event.type === 'historical-import'));
+}
+
 function getQuoteDashboardMonthKey(quote) {
+  // Historical recovery is for consultation, never a monthly sale or quotation.
+  if (isHistoricalQuote(quote)) return '';
   if (isClosed(quote)) {
-    if (quote.closeDetails?.historicalImport && !quote.closeDetails.closedAt) return quote.quoteDate?.slice(0, 7) || '';
     return getDashboardMonthKey(quote.closeDetails?.closedAt || quote.statusUpdatedAt || quote.createdAt);
   }
   if (quote.quoteDate && /^\d{4}-\d{2}/.test(quote.quoteDate)) return quote.quoteDate.slice(0, 7);
   return getDashboardMonthKey(quote.createdAt);
+}
+
+function selectDashboardQuotes(quotes, period, snapshotQuotes, now) {
+  if (period === 'general') return quotes;
+  if (period === 'current') {
+    const month = getDashboardMonthKey(now);
+    return quotes.filter(quote => getQuoteDashboardMonthKey(quote) === month);
+  }
+  // Older snapshots may predate the recovery flag: consult the live records too.
+  const historicalIds = new Set(quotes.filter(isHistoricalQuote).map(quote => quote.id));
+  return snapshotQuotes.filter(quote => !isHistoricalQuote(quote) && !historicalIds.has(quote.id));
 }
 
 function serializeDashboardQuotes(quotes) {
@@ -3771,7 +3788,7 @@ export function App() {
       return;
     }
 
-    const closedQuotes = quotes.filter(isClosed);
+    const closedQuotes = quotes.filter(quote => isClosed(quote) && !isHistoricalQuote(quote));
     const closedIds = new Set(closedQuotes.map((quote) => quote.id));
 
     if (previousClosedQuoteIdsRef.current === null) {
@@ -4158,12 +4175,7 @@ export function App() {
   );
 
   const dashboardDisplayedQuotes = useMemo(() => {
-    if (dashboardPeriod === 'general') return quotes;
-    if (dashboardPeriod === 'current') {
-      const currentMonthKey = getDashboardMonthKey(now);
-      return quotes.filter((quote) => getQuoteDashboardMonthKey(quote) === currentMonthKey);
-    }
-    return dashboardSnapshotQuotes;
+    return selectDashboardQuotes(quotes, dashboardPeriod, dashboardSnapshotQuotes, now);
   }, [dashboardPeriod, dashboardSnapshotQuotes, now, quotes]);
 
   const rotaxMetrics = useMemo(

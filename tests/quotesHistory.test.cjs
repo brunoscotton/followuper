@@ -10,7 +10,7 @@ function parser(sheets) {
     if (!sheets[sheet - 1]) throw new Error('Sheet not found');
     return sheets[sheet - 1];
   }});
-  loadFunctions(context, ['parseQuotesUploadFile', 'buildHistoricalQuote', 'shouldAutoArchiveQuote', 'getQuoteDashboardMonthKey']);
+  loadFunctions(context, ['parseQuotesUploadFile', 'buildHistoricalQuote', 'shouldAutoArchiveQuote', 'getQuoteDashboardMonthKey', 'selectDashboardQuotes']);
   return context;
 }
 
@@ -62,13 +62,55 @@ test('old closed orders never auto-archive; open quotes retain 15-day inactivity
   assert.equal(context.shouldAutoArchiveQuote({ ...old, status: 'sem-resposta' }, new Date('2025-01-19')), true);
 });
 
-test('historical order without known closing date uses issue month, not import month', async () => {
+test('historical order without known closing date stays outside all monthly indicators', async () => {
   const context = parser([[headers, item]]);
   const row = (await context.parseQuotesUploadFile({})).rows[0];
   const result = context.buildHistoricalQuote(row);
   assert.equal(result.closeDetails.closedAt, '');
-  assert.equal(context.getQuoteDashboardMonthKey(result), '2025-01');
+  assert.equal(context.getQuoteDashboardMonthKey(result), '');
   assert.match(result.createdAt, /^2025-01-03/);
+});
+
+test('recovered orders never inflate monthly closing totals even with a saved December closing date', () => {
+  const context = parser([]);
+  const historical = { id: 'history', status: 'fechada', quoteDate: '2025-01-03', quoteValue: 'R$ 4.705.041,88',
+    closeDetails: { historicalImport: true, closedAt: '2026-12-08T12:00:00Z' } };
+  const liveSale = { id: 'sale', status: 'fechada', quoteDate: '2026-11-30',
+    closeDetails: { closedAt: '2026-12-09T12:00:00Z' } };
+  const open = { id: 'open', status: 'sem-resposta', quoteDate: '2026-12-09' };
+  const all = [historical, liveSale, open];
+  assert.equal(context.getQuoteDashboardMonthKey(historical), '');
+  assert.equal(context.getQuoteDashboardMonthKey(liveSale), '2026-12');
+  assert.equal(context.selectDashboardQuotes(all, 'current', [], new Date('2026-12-09T12:00:00Z')).map(q => q.id).join(','), 'sale,open');
+  assert.equal(all.length, 3, 'consultation collection is unchanged');
+  assert.equal(context.selectDashboardQuotes(all, 'general', [], new Date()).length, 3);
+});
+
+test('historical recovery is excluded in original issue month as well as import month', () => {
+  const context = parser([]);
+  const recovered = { id: '1', status: 'fechada', quoteDate: '2025-01-03', closeDetails: { historicalImport: true } };
+  for (const month of ['2025-01-15', '2026-12-09']) {
+    assert.equal(context.selectDashboardQuotes([recovered], 'current', [], new Date(month)).length, 0);
+  }
+});
+
+test('monthly snapshots exclude recovered IDs using live records and flags saved in the snapshot', () => {
+  const context = parser([]);
+  const snapshot = [
+    { id: 'recovered-later', status: 'fechada', closeDetails: { closedAt: '2026-12-08' } },
+    { id: 'already-flagged', status: 'fechada', closeDetails: { historicalImport: true } },
+    { id: 'history-event', status: 'fechada', history: [{ type: 'historical-import' }] },
+    { id: 'real-sale', status: 'fechada', closeDetails: { closedAt: '2026-12-01' } },
+  ];
+  const live = [{ id: 'recovered-later', closeDetails: { historicalImport: true } }];
+  assert.equal(context.selectDashboardQuotes(live, '2026-12', snapshot, new Date()).map(q => q.id).join(','), 'real-sale');
+  assert.equal(snapshot.length, 4);
+});
+
+test('recovery history still protects monthly totals if close details were subsequently replaced', () => {
+  const context = parser([]);
+  assert.equal(context.getQuoteDashboardMonthKey({ status: 'fechada', quoteDate: '2025-01-03',
+    closeDetails: { closedAt: '2026-12-08' }, history: [{ type: 'historical-import' }] }), '');
 });
 
 function importer({ count = 205, failBatch = 0, historical = true, existing = [] } = {}) {
