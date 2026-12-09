@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { installLocalStorageQuotaGuard } from './services/storageGuard';
 import { App } from './App.jsx';
 import './styles.css';
+import './themes.css';
 
 installLocalStorageQuotaGuard();
 

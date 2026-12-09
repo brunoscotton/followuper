@@ -42,6 +42,7 @@ import {
 } from 'lucide-react';
 import JSZip from 'jszip';
 import React from 'react';
+import { ThemeControl } from './components/ThemeControl';
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { readSheet } from 'read-excel-file/browser';
 import { getCurrentSession, onAuthChange, signIn, signOut } from './services/authRepository';
@@ -7715,6 +7716,7 @@ export function App() {
   return (
     <main className={`app-shell${layoutMode === 'dashboard' ? ' dashboard-shell' : ''}${useSideMenu ? ' side-menu-shell' : ''}`}>
       <section className="topbar">
+        <div className="clean-theme-brand"><strong>FollowUper</strong><span>Espaço de trabalho</span></div>
         {layoutMode !== 'dashboard' && !useSideMenu && (
           <div className="topbar-brand">
           <p className="eyebrow">Dashboard comercial</p>
@@ -7726,6 +7728,7 @@ export function App() {
         <div className="top-stack">
           {useSideMenu ? (
             <div className="session-actions compact-top-actions">
+              <ThemeControl user={user} />
               <div className="menu-dropdown-wrap">
                 <button className="view-button" type="button" onClick={() => setLayoutMenuOpen((current) => !current)}>
                   Layout
@@ -7760,6 +7763,7 @@ export function App() {
             </div>
           ) : layoutMode !== 'complete' ? (
             <div className="session-actions">
+              <ThemeControl user={user} />
               <div className="menu-dropdown-wrap">
                 <button className="view-button" type="button" onClick={() => setMainMenuOpen((current) => !current)}>
                   <MenuIcon size={16} />
@@ -7829,6 +7833,7 @@ export function App() {
           ) : (
             <>
               <div className="session-actions">
+                <ThemeControl user={user} />
                 <span className="data-badge">
                   <Database size={15} />
                   {dataStatus}
