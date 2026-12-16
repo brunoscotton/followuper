@@ -110,6 +110,20 @@ create table if not exists public.info_blocks (
   updated_at timestamptz not null default now()
 );
 
+create table if not exists public.id_records (
+  id uuid primary key,
+  part_number text not null,
+  id_code text not null,
+  creation_date date not null,
+  quote_number text,
+  order_number text,
+  created_at timestamptz not null default now(),
+  constraint id_records_quote_or_order_check check (
+    nullif(trim(coalesce(quote_number, '')), '') is not null
+    or nullif(trim(coalesce(order_number, '')), '') is not null
+  )
+);
+
 create table if not exists public.rotax_training_blocks (
   id uuid primary key,
   category text not null check (category in ('internal', 'explanation', 'indications')),
@@ -794,6 +808,7 @@ alter table public.quotes replica identity full;
 alter table public.online_quotes replica identity full;
 alter table public.tracking_entries replica identity full;
 alter table public.info_blocks replica identity full;
+alter table public.id_records replica identity full;
 alter table public.rotax_training_blocks replica identity full;
 alter table public.rotax_training_sessions replica identity full;
 alter table public.rotax_training_students replica identity full;
@@ -827,6 +842,7 @@ alter table public.quotes enable row level security;
 alter table public.online_quotes enable row level security;
 alter table public.tracking_entries enable row level security;
 alter table public.info_blocks enable row level security;
+alter table public.id_records enable row level security;
 alter table public.rotax_training_blocks enable row level security;
 alter table public.rotax_training_sessions enable row level security;
 alter table public.rotax_training_students enable row level security;
@@ -871,6 +887,10 @@ drop policy if exists "Authenticated users can read info blocks" on public.info_
 drop policy if exists "Authenticated users can insert info blocks" on public.info_blocks;
 drop policy if exists "Authenticated users can update info blocks" on public.info_blocks;
 drop policy if exists "Authenticated users can delete info blocks" on public.info_blocks;
+drop policy if exists "Authenticated users can read I.D records" on public.id_records;
+drop policy if exists "Authenticated users can insert I.D records" on public.id_records;
+drop policy if exists "Authenticated users can update I.D records" on public.id_records;
+drop policy if exists "Authenticated users can delete I.D records" on public.id_records;
 drop policy if exists "Authenticated users can read rotax training blocks" on public.rotax_training_blocks;
 drop policy if exists "Authenticated users can insert rotax training blocks" on public.rotax_training_blocks;
 drop policy if exists "Authenticated users can update rotax training blocks" on public.rotax_training_blocks;
@@ -1072,6 +1092,12 @@ create policy "Authenticated users can delete info blocks"
   for delete
   to authenticated
   using (true);
+
+create policy "Authenticated users can read I.D records" on public.id_records for select to authenticated using (true);
+create policy "Authenticated users can insert I.D records" on public.id_records for insert to authenticated with check (true);
+create policy "Authenticated users can update I.D records" on public.id_records for update to authenticated using (true) with check (true);
+create policy "Authenticated users can delete I.D records" on public.id_records for delete to authenticated using (true);
+grant select, insert, update, delete on public.id_records to authenticated;
 
 create policy "Authenticated users can read rotax training blocks"
   on public.rotax_training_blocks
@@ -1766,6 +1792,13 @@ begin
       and tablename = 'info_blocks'
   ) then
     alter publication supabase_realtime add table public.info_blocks;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'id_records'
+  ) then
+    alter publication supabase_realtime add table public.id_records;
   end if;
 
   if not exists (

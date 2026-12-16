@@ -3,6 +3,7 @@ import {
   Activity,
   Bell,
   BookOpenText,
+  Barcode,
   CalendarClock,
   CheckCircle2,
   ChevronLeft,
@@ -67,6 +68,14 @@ import {
   updateOnlineQuote,
 } from './services/onlineQuotesRepository';
 import { isSupabaseConfigured } from './services/supabaseClient';
+import {
+  cacheIdRecords,
+  createIdRecord,
+  loadIdRecords,
+  sortIdRecords,
+  subscribeToIdRecordChanges,
+} from './services/idRecordsRepository';
+import { parseIdLabel } from './services/idLabelParser';
 import {
   loadUserActivity,
   registerUserProfile,
@@ -2909,6 +2918,7 @@ function syncCollection(current, eventType, item, oldId, sorter, cache) {
 export function App() {
   const [quotes, setQuotes] = useState([]);
   const [onlineQuotes, setOnlineQuotes] = useState([]);
+  const [idRecords, setIdRecords] = useState([]);
   const [trackingEntries, setTrackingEntries] = useState([]);
   const [infoBlocks, setInfoBlocks] = useState([]);
   const [rotaxBlocks, setRotaxBlocks] = useState([]);
@@ -3175,6 +3185,7 @@ export function App() {
       loadedSectionsRef.current.clear();
       setQuotes([]);
       setOnlineQuotes([]);
+      setIdRecords([]);
       setTrackingEntries([]);
       setInfoBlocks([]);
       setUploadAudits([]);
@@ -3401,6 +3412,21 @@ export function App() {
             if (!active) return;
             setOnlineQuotes(result.onlineQuotes);
             markLoaded();
+          }
+          return;
+        }
+
+        if (activeView === 'idRecords') {
+          if (shouldReload) {
+            const result = await loadIdRecords();
+            if (!active) return;
+            setIdRecords(result.records);
+            markLoaded();
+          }
+          if (isSupabaseConfigured) {
+            unsubscribe = subscribeToIdRecordChanges(({ eventType, record, oldId }) => {
+              setIdRecords((current) => syncCollection(current, eventType, record, oldId, sortIdRecords, cacheIdRecords));
+            });
           }
           return;
         }
@@ -7739,6 +7765,26 @@ export function App() {
     if (view !== 'quotes') setSideQuoteFormOpen(false);
   }
 
+  async function addIdRecord(record) {
+    const newRecord = {
+      id: crypto.randomUUID(),
+      ...record,
+      createdAt: new Date().toISOString(),
+    };
+    const previousRecords = idRecords;
+    setIdRecords((current) => sortIdRecords([...current, newRecord]));
+    try {
+      const savedRecord = await createIdRecord(newRecord);
+      setIdRecords((current) => sortIdRecords(current.map((item) => (item.id === newRecord.id ? savedRecord : item))));
+      setAppError('');
+      return true;
+    } catch (error) {
+      setIdRecords(previousRecords);
+      setAppError(error.message || 'Não foi possível salvar o cadastro I.D.');
+      return false;
+    }
+  }
+
   function navigateSideMenuHome() {
     setActiveView('quotes');
     setActiveTab('abertas');
@@ -8158,6 +8204,8 @@ export function App() {
           onFinalize={finalizeOnlineQuote}
           onRemove={removeOnlineQuote}
         />
+      ) : activeView === 'idRecords' ? (
+        <IdRecordsWorkspace records={idRecords} onAdd={addIdRecord} />
       ) : activeView === 'tracking' ? (
         <TrackingWorkspace
           activeTrackingTab={activeTrackingTab}
@@ -10124,6 +10172,10 @@ function SideNavigation({
           Cotações online
           {onlineQuoteCount > 0 && <strong>{onlineQuoteCount}</strong>}
         </button>
+        <button className={activeView === 'idRecords' ? 'side-nav-button active' : 'side-nav-button'} type="button" onClick={() => onNavigate('idRecords')}>
+          <Barcode size={17} />
+          I.D
+        </button>
         <button className={activeView === 'info' ? 'side-nav-button active' : 'side-nav-button'} type="button" onClick={() => onNavigate('info')}>
           <BookOpenText size={17} />
           Painel infos.
@@ -10227,6 +10279,125 @@ function SideNavigation({
 
 function getOnlineQuoteNumber(quote, index = 0) {
   return quote.controlNumber || String(index + 1).padStart(5, '0');
+}
+
+function IdRecordsWorkspace({ records, onAdd }) {
+  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [scannerValue, setScannerValue] = useState('');
+  const [form, setForm] = useState({ partNumber: '', idCode: '', creationDate: formatDateInputValue(new Date()), quoteNumber: '', orderNumber: '' });
+  const [formError, setFormError] = useState('');
+  const scannerRef = useRef(null);
+
+  function openForm() {
+    setForm({ partNumber: '', idCode: '', creationDate: formatDateInputValue(new Date()), quoteNumber: '', orderNumber: '' });
+    setScannerValue('');
+    setFormError('');
+    setIsFormOpen(true);
+  }
+
+  function applyScan(rawValue = scannerValue) {
+    const parsed = parseIdLabel(rawValue);
+    if (!parsed.partNumber || !parsed.id) {
+      setFormError('Não consegui identificar P/N e I.D. Confira a leitura ou preencha os campos manualmente.');
+      return;
+    }
+    setForm((current) => ({ ...current, partNumber: parsed.partNumber, idCode: parsed.id }));
+    setFormError('');
+    setScannerValue('');
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!form.quoteNumber.trim() && !form.orderNumber.trim()) {
+      setFormError('Informe pelo menos o Orçamento ou o Pedido.');
+      return;
+    }
+    setFormError('');
+    setIsSaving(true);
+    try {
+      const saved = await onAdd({
+        partNumber: form.partNumber.trim(),
+        idCode: form.idCode.trim(),
+        creationDate: form.creationDate,
+        quoteNumber: form.quoteNumber.trim(),
+        orderNumber: form.orderNumber.trim(),
+      });
+      if (saved) setIsFormOpen(false);
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  return (
+    <section className="id-records-workspace">
+      <header className="id-records-header">
+        <div>
+          <p className="eyebrow">Controle de etiquetas</p>
+          <h1>I.D</h1>
+          <p>Cadastre e consulte os IDs vinculados a orçamentos e pedidos.</p>
+        </div>
+        <button className="primary-button" type="button" onClick={openForm}><Plus size={17} /> Adicionar</button>
+      </header>
+
+      {records.length === 0 ? (
+        <div className="empty-state"><Barcode size={26} /><p>Nenhum I.D cadastrado ainda.</p></div>
+      ) : (
+        <div className="id-records-table-wrap">
+          <table className="id-records-table">
+            <thead><tr><th>P/N</th><th>I.D</th><th>Data da criação</th><th>Orçamento</th><th>Pedido</th></tr></thead>
+            <tbody>{records.map((record) => (
+              <tr key={record.id}>
+                <td>{record.partNumber}</td><td>{record.idCode}</td><td>{formatDate(`${record.creationDate}T12:00:00`)}</td>
+                <td>{record.quoteNumber || '—'}</td><td>{record.orderNumber || '—'}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      )}
+
+      {isFormOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsFormOpen(false); }}>
+          <form className="close-modal id-record-modal" role="dialog" aria-modal="true" aria-labelledby="id-record-title" onSubmit={submit}>
+            <div className="modal-header">
+              <div><p className="eyebrow">Novo cadastro</p><h2 id="id-record-title">Adicionar I.D</h2></div>
+              <button className="icon-button" type="button" aria-label="Fechar" onClick={() => setIsFormOpen(false)}><X size={19} /></button>
+            </div>
+            <label className="id-scan-field">
+              <span><Barcode size={16} /> Ler etiqueta (o Enter do scanner será usado somente para preencher P/N e I.D)</span>
+              <input
+                ref={scannerRef}
+                autoFocus
+                value={scannerValue}
+                onChange={(event) => setScannerValue(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    applyScan(event.currentTarget.value);
+                  }
+                }}
+                placeholder="Aponte o scanner ou digite a sequência da etiqueta"
+              />
+            </label>
+            <div className="id-record-fields">
+              <label>P/N<input required value={form.partNumber} onChange={(event) => setForm((current) => ({ ...current, partNumber: event.target.value }))} /></label>
+              <label>I.D<input required value={form.idCode} onChange={(event) => setForm((current) => ({ ...current, idCode: event.target.value }))} /></label>
+              <label>Data da criação<input type="date" required value={form.creationDate} onChange={(event) => setForm((current) => ({ ...current, creationDate: event.target.value }))} /></label>
+              <label>Orçamento<input value={form.quoteNumber} onChange={(event) => setForm((current) => ({ ...current, quoteNumber: event.target.value }))} /></label>
+              <label>Pedido<input value={form.orderNumber} onChange={(event) => setForm((current) => ({ ...current, orderNumber: event.target.value }))} /></label>
+            </div>
+            <p className="id-record-hint">Informe pelo menos um: Orçamento ou Pedido. Os dois também podem ser preenchidos.</p>
+            {formError && <p className="id-record-error" role="alert">{formError}</p>}
+            <div className="modal-actions">
+              <button className="secondary-button" type="button" onClick={() => setIsFormOpen(false)}>Cancelar</button>
+              <button className="primary-button" type="submit" disabled={isSaving}><Plus size={16} /> {isSaving ? 'Salvando…' : 'Salvar cadastro'}</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </section>
+  );
 }
 
 function OnlineQuotesWorkspace({ currentUser, onlineQuotes, onAccept, onCancelAccept, onFinalize, onRemove }) {
