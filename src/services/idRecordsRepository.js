@@ -73,6 +73,32 @@ export async function createIdRecord(record) {
   return savedRecord;
 }
 
+export async function updateIdRecord(id, record) {
+  const updatedRecord = { ...record, id };
+  if (!supabase) {
+    const records = sortIdRecords(loadLocalRecords().map((item) => (item.id === id ? { ...item, ...updatedRecord } : item)));
+    saveLocalRecords(records);
+    return records.find((item) => item.id === id);
+  }
+
+  const { data, error } = await supabase.from('id_records').update(toRow(updatedRecord)).eq('id', id).select('*').single();
+  if (error) throw error;
+  const savedRecord = toIdRecord(data);
+  saveLocalRecords([...loadLocalRecords().filter((item) => item.id !== id), savedRecord]);
+  return savedRecord;
+}
+
+export async function deleteIdRecord(id) {
+  if (!supabase) {
+    saveLocalRecords(loadLocalRecords().filter((item) => item.id !== id));
+    return;
+  }
+
+  const { error } = await supabase.from('id_records').delete().eq('id', id);
+  if (error) throw error;
+  saveLocalRecords(loadLocalRecords().filter((item) => item.id !== id));
+}
+
 export function subscribeToIdRecordChanges(onChange) {
   if (!supabase) return () => {};
   const channel = supabase

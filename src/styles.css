@@ -4915,7 +4915,7 @@ td {
 
 .id-records-table {
   border-collapse: collapse;
-  min-width: 680px;
+  min-width: 760px;
   width: 100%;
 }
 
@@ -4935,6 +4935,11 @@ td {
 
 .id-records-table tr:last-child td {
   border-bottom: 0;
+}
+
+.id-record-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .id-record-modal {

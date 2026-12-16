@@ -23,6 +23,7 @@ import {
   LogOut,
   Menu as MenuIcon,
   Minus,
+  MoreVertical,
   PackageSearch,
   PanelLeft,
   Pencil,
@@ -71,9 +72,11 @@ import { isSupabaseConfigured } from './services/supabaseClient';
 import {
   cacheIdRecords,
   createIdRecord,
+  deleteIdRecord as deleteStoredIdRecord,
   loadIdRecords,
   sortIdRecords,
   subscribeToIdRecordChanges,
+  updateIdRecord as updateStoredIdRecord,
 } from './services/idRecordsRepository';
 import { parseIdLabel } from './services/idLabelParser';
 import {
@@ -7785,6 +7788,35 @@ export function App() {
     }
   }
 
+  async function updateIdRecord(id, changes) {
+    const previousRecords = idRecords;
+    setIdRecords((current) => sortIdRecords(current.map((item) => (item.id === id ? { ...item, ...changes } : item))));
+    try {
+      const savedRecord = await updateStoredIdRecord(id, changes);
+      setIdRecords((current) => sortIdRecords(current.map((item) => (item.id === id ? savedRecord : item))));
+      setAppError('');
+      return true;
+    } catch (error) {
+      setIdRecords(previousRecords);
+      setAppError(error.message || 'Não foi possível atualizar o cadastro I.D.');
+      return false;
+    }
+  }
+
+  async function removeIdRecord(id) {
+    const previousRecords = idRecords;
+    setIdRecords((current) => current.filter((item) => item.id !== id));
+    try {
+      await deleteStoredIdRecord(id);
+      setAppError('');
+      return true;
+    } catch (error) {
+      setIdRecords(previousRecords);
+      setAppError(error.message || 'Não foi possível excluir o cadastro I.D.');
+      return false;
+    }
+  }
+
   function navigateSideMenuHome() {
     setActiveView('quotes');
     setActiveTab('abertas');
@@ -8205,7 +8237,7 @@ export function App() {
           onRemove={removeOnlineQuote}
         />
       ) : activeView === 'idRecords' ? (
-        <IdRecordsWorkspace records={idRecords} onAdd={addIdRecord} />
+        <IdRecordsWorkspace records={idRecords} onAdd={addIdRecord} onUpdate={updateIdRecord} onRemove={removeIdRecord} />
       ) : activeView === 'tracking' ? (
         <TrackingWorkspace
           activeTrackingTab={activeTrackingTab}
@@ -10281,19 +10313,35 @@ function getOnlineQuoteNumber(quote, index = 0) {
   return quote.controlNumber || String(index + 1).padStart(5, '0');
 }
 
-function IdRecordsWorkspace({ records, onAdd }) {
+function IdRecordsWorkspace({ records, onAdd, onUpdate, onRemove }) {
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [scannerValue, setScannerValue] = useState('');
+  const [editingRecordId, setEditingRecordId] = useState('');
+  const [openMenuId, setOpenMenuId] = useState('');
   const [form, setForm] = useState({ partNumber: '', idCode: '', creationDate: formatDateInputValue(new Date()), quoteNumber: '', orderNumber: '' });
   const [formError, setFormError] = useState('');
   const scannerRef = useRef(null);
 
-  function openForm() {
-    setForm({ partNumber: '', idCode: '', creationDate: formatDateInputValue(new Date()), quoteNumber: '', orderNumber: '' });
+  function openForm(record = null) {
+    setEditingRecordId(record?.id || '');
+    setForm(record ? {
+      partNumber: record.partNumber,
+      idCode: record.idCode,
+      creationDate: record.creationDate,
+      quoteNumber: record.quoteNumber || '',
+      orderNumber: record.orderNumber || '',
+    } : { partNumber: '', idCode: '', creationDate: formatDateInputValue(new Date()), quoteNumber: '', orderNumber: '' });
     setScannerValue('');
     setFormError('');
+    setOpenMenuId('');
     setIsFormOpen(true);
+  }
+
+  function closeForm() {
+    if (isSaving) return;
+    setIsFormOpen(false);
+    setEditingRecordId('');
   }
 
   function applyScan(rawValue = scannerValue) {
@@ -10316,17 +10364,27 @@ function IdRecordsWorkspace({ records, onAdd }) {
     setFormError('');
     setIsSaving(true);
     try {
-      const saved = await onAdd({
+      const values = {
         partNumber: form.partNumber.trim(),
         idCode: form.idCode.trim(),
         creationDate: form.creationDate,
         quoteNumber: form.quoteNumber.trim(),
         orderNumber: form.orderNumber.trim(),
-      });
-      if (saved) setIsFormOpen(false);
+      };
+      const saved = editingRecordId ? await onUpdate(editingRecordId, values) : await onAdd(values);
+      if (saved) {
+        setIsFormOpen(false);
+        setEditingRecordId('');
+      }
     } finally {
       setIsSaving(false);
     }
+  }
+
+  async function removeRecord(record) {
+    setOpenMenuId('');
+    if (!window.confirm(`Excluir o cadastro I.D ${record.idCode}?`)) return;
+    await onRemove(record.id);
   }
 
   return (
@@ -10337,7 +10395,7 @@ function IdRecordsWorkspace({ records, onAdd }) {
           <h1>I.D</h1>
           <p>Cadastre e consulte os IDs vinculados a orçamentos e pedidos.</p>
         </div>
-        <button className="primary-button" type="button" onClick={openForm}><Plus size={17} /> Adicionar</button>
+        <button className="primary-button" type="button" onClick={() => openForm()}><Plus size={17} /> Adicionar</button>
       </header>
 
       {records.length === 0 ? (
@@ -10345,11 +10403,31 @@ function IdRecordsWorkspace({ records, onAdd }) {
       ) : (
         <div className="id-records-table-wrap">
           <table className="id-records-table">
-            <thead><tr><th>P/N</th><th>I.D</th><th>Data da criação</th><th>Orçamento</th><th>Pedido</th></tr></thead>
+            <thead><tr><th>P/N</th><th>I.D</th><th>Data da criação</th><th>Orçamento</th><th>Pedido</th><th>Ações</th></tr></thead>
             <tbody>{records.map((record) => (
               <tr key={record.id}>
                 <td>{record.partNumber}</td><td>{record.idCode}</td><td>{formatDate(`${record.creationDate}T12:00:00`)}</td>
                 <td>{record.quoteNumber || '—'}</td><td>{record.orderNumber || '—'}</td>
+                <td>
+                  <div className="menu-dropdown-wrap id-record-actions">
+                    <button
+                      className="icon-button neutral"
+                      type="button"
+                      aria-label={`Ações do I.D ${record.idCode}`}
+                      aria-haspopup="menu"
+                      aria-expanded={openMenuId === record.id}
+                      onClick={() => setOpenMenuId((current) => current === record.id ? '' : record.id)}
+                    >
+                      <MoreVertical size={17} />
+                    </button>
+                    {openMenuId === record.id && (
+                      <div className="top-dropdown-menu compact" role="menu">
+                        <button type="button" role="menuitem" onClick={() => openForm(record)}><Pencil size={15} /> Editar</button>
+                        <button type="button" role="menuitem" onClick={() => removeRecord(record)}><Trash2 size={15} /> Excluir</button>
+                      </div>
+                    )}
+                  </div>
+                </td>
               </tr>
             ))}</tbody>
           </table>
@@ -10357,11 +10435,11 @@ function IdRecordsWorkspace({ records, onAdd }) {
       )}
 
       {isFormOpen && (
-        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsFormOpen(false); }}>
+        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeForm(); }}>
           <form className="close-modal id-record-modal" role="dialog" aria-modal="true" aria-labelledby="id-record-title" onSubmit={submit}>
             <div className="modal-header">
-              <div><p className="eyebrow">Novo cadastro</p><h2 id="id-record-title">Adicionar I.D</h2></div>
-              <button className="icon-button" type="button" aria-label="Fechar" onClick={() => setIsFormOpen(false)}><X size={19} /></button>
+              <div><p className="eyebrow">{editingRecordId ? 'Editar cadastro' : 'Novo cadastro'}</p><h2 id="id-record-title">{editingRecordId ? 'Editar I.D' : 'Adicionar I.D'}</h2></div>
+              <button className="icon-button" type="button" aria-label="Fechar" onClick={closeForm}><X size={19} /></button>
             </div>
             <label className="id-scan-field">
               <span><Barcode size={16} /> Ler etiqueta (o Enter do scanner será usado somente para preencher P/N e I.D)</span>
@@ -10390,8 +10468,8 @@ function IdRecordsWorkspace({ records, onAdd }) {
             <p className="id-record-hint">Informe pelo menos um: Orçamento ou Pedido. Os dois também podem ser preenchidos.</p>
             {formError && <p className="id-record-error" role="alert">{formError}</p>}
             <div className="modal-actions">
-              <button className="secondary-button" type="button" onClick={() => setIsFormOpen(false)}>Cancelar</button>
-              <button className="primary-button" type="submit" disabled={isSaving}><Plus size={16} /> {isSaving ? 'Salvando…' : 'Salvar cadastro'}</button>
+              <button className="secondary-button" type="button" onClick={closeForm} disabled={isSaving}>Cancelar</button>
+              <button className="primary-button" type="submit" disabled={isSaving}>{isSaving ? 'Salvando…' : editingRecordId ? <><Save size={16} /> Salvar alterações</> : <><Plus size={16} /> Salvar cadastro</>}</button>
             </div>
           </form>
         </div>
