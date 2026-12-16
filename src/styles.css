@@ -3700,6 +3700,31 @@ td {
   resize: vertical;
 }
 
+.billing-subtabs { grid-template-columns: repeat(2, minmax(140px, 240px)); }
+.billing-table-tools { flex-wrap: wrap; }
+.billing-table-tools > label:not(.search-box) { display: grid; gap: 4px; min-width: 180px; }
+.billing-pending-hint { color: #52616c; margin: 0; font-size: .88rem; }
+.billing-clickable-row { cursor: pointer; }
+.billing-clickable-row:focus-visible { outline: 2px solid #087e7c; outline-offset: -2px; }
+.billing-table .billing-note-cell { white-space: normal; }
+.billing-table .billing-row-actions { color: #354353; background: #f6f8fa; border-color: #d9e0e7; }
+.billing-tag { display: inline-block; border-radius: 5px; padding: 4px 8px; font-size: .78rem; line-height: 1.4; font-weight: 600; margin: 2px 4px 2px 0; overflow-wrap: anywhere; }
+.billing-table .billing-observation-row > td { position: static; min-width: 0; max-width: none; white-space: normal; text-align: left; background: #f6faf9; box-shadow: none; padding: 18px; }
+.billing-expanded-note { position: sticky; left: 18px; width: min(900px, 75vw); }
+.billing-expanded-note p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1.05rem; line-height: 1.65; margin: 10px 0 0; }
+.billing-entry-menu { position: fixed; z-index: 120; width: 220px; padding: 6px; background: #fff; border: 1px solid #d9e0e7; border-radius: 10px; box-shadow: 0 8px 24px #102b3b2b; display: grid; }
+.billing-entry-menu button { text-align: left; border: 0; background: transparent; color: #193443; padding: 11px 10px; border-radius: 5px; cursor: pointer; }
+.billing-entry-menu button:hover, .billing-entry-menu button:focus-visible { background: #e8f5f2; }
+.billing-entry-menu .billing-delete-action { color: #a11833; }
+.billing-entry-menu button:disabled { opacity: .5; cursor: not-allowed; }
+.billing-tags-modal { width: min(620px, 94vw); max-height: 90vh; overflow-y: auto; }
+.billing-tags-modal fieldset { border: 1px solid #d9e0e7; border-radius: 8px; display: grid; gap: 12px; padding: 14px; }
+.billing-tags-modal legend { font-weight: 600; padding: 0 5px; }
+.billing-tags-modal input[type="color"] { width: 80px; height: 40px; padding: 3px; }
+.billing-tags-choices { display: flex; flex-wrap: wrap; gap: 10px; }
+.billing-tags-choices label { display: inline-flex; align-items: center; gap: 7px; }
+.billing-tags-choices input[type="checkbox"] { width: auto; min-height: 0; }
+
 .contracts-panel,
 .returns-panel,
 .warranties-panel {

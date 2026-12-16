@@ -44,6 +44,7 @@ import JSZip from 'jszip';
 import React from 'react';
 import { ThemeControl } from './components/ThemeControl';
 import { HistoricalRepairModal } from './components/HistoricalRepairModal';
+import { BillingWorkspacePanel } from './components/BillingWorkspacePanel';
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { readSheet } from 'read-excel-file/browser';
 import { getCurrentSession, onAuthChange, signIn, signOut } from './services/authRepository';
@@ -146,8 +147,10 @@ import {
 } from './services/contractTemplatesRepository';
 import {
   cacheBillingEntries,
+  createBillingTag,
   deleteBillingEntry,
   loadBillingEntries,
+  loadBillingTags,
   replaceBillingEntriesForSellerWithSnapshot,
   restoreLastBillingUpload,
   sortBillingEntries,
@@ -2068,7 +2071,9 @@ async function parseBillingUploadFile(file) {
     return acc;
   }, []);
 
-  if (entries.length === 0) throw new Error('Nao encontrei linhas validas na planilha de cobranca.');
+  if (entries.length === 0 && !headers.some(header => normalizeBillingSearchText(header.label).includes('titulo') && normalizeBillingSearchText(header.label).includes('numero'))) {
+    throw new Error('Nao encontrei linhas validas na planilha de cobranca.');
+  }
   return entries;
 }
 
@@ -2947,6 +2952,7 @@ export function App() {
   const [activeRotaxSessionId, setActiveRotaxSessionId] = useState('');
   const [activeRotaxInfoCategory, setActiveRotaxInfoCategory] = useState('internal');
   const [activeBillingSeller, setActiveBillingSeller] = useState(billingSellers[0]);
+  const [billingTags, setBillingTags] = useState([]);
   const [sideMenuCollapsed, setSideMenuCollapsed] = useState(false);
   const [activeReturnTab, setActiveReturnTab] = useState('andamento');
   const [activeWarrantyTab, setActiveWarrantyTab] = useState('andamento');
@@ -3183,6 +3189,7 @@ export function App() {
       setCustomersLoaded(false);
       setCustomersMode('');
       setBillingEntries([]);
+      setBillingTags([]);
       setBillingUploads([]);
       setReturnEntries([]);
       setWarrantyEntries([]);
@@ -3499,10 +3506,19 @@ export function App() {
             if (!active) return;
             setBillingEntries(result.entries);
             setBillingUploads(result.uploads || []);
+            setBillingTags(result.tags || []);
             markLoaded();
+          } else {
+            const tags = await loadBillingTags();
+            if (!active) return;
+            setBillingTags(tags);
           }
           if (isSupabaseConfigured) {
-            unsubscribe = subscribeToBillingChanges(({ collection, eventType, entry, upload, oldId }) => {
+            unsubscribe = subscribeToBillingChanges(({ collection, eventType, entry, upload, tag, oldId }) => {
+              if (collection === 'tags') {
+                setBillingTags(current => eventType === 'DELETE' ? current.filter(item => item.id !== oldId) : tag ? [...current.filter(item => item.id !== tag.id), tag] : current);
+                return;
+              }
               if (collection === 'uploads') {
                 setBillingUploads((current) => {
                   if (eventType === 'DELETE') return current.filter((item) => item.seller !== oldId);
@@ -5572,6 +5588,7 @@ export function App() {
 
     try {
       const importedRows = await parseBillingUploadFile(file);
+      if (importedRows.length === 0 && !window.confirm(`A planilha de ${seller} está sem títulos. Confirmar a atualização? As pendências serão preservadas e marcadas FINALIZADA; a lista principal ficará vazia.`)) return false;
       const result = await replaceBillingEntriesForSellerWithSnapshot(seller, importedRows, {
         seller,
         fileName: file.name,
@@ -5884,7 +5901,20 @@ export function App() {
     } catch (error) {
       setBillingEntries(previousEntries);
       setAppError(error.message || 'Nao foi possivel excluir a cobranca.');
+      throw error;
     }
+  }
+
+  async function changeBillingEntry(entry, changes) {
+    const saved = await updateBillingEntry(entry.id, changes);
+    setBillingEntries(current => sortBillingEntries(current.map(item => item.id === saved.id ? saved : item)));
+    return saved;
+  }
+
+  async function addBillingTag(name, color) {
+    const tag = await createBillingTag(name, color);
+    setBillingTags(current => [...current.filter(item => item.id !== tag.id), tag]);
+    return tag;
   }
 
   async function restoreBillingUpload(seller) {
@@ -8201,6 +8231,9 @@ export function App() {
         activeSeller={activeBillingSeller}
         entries={billingEntries}
         uploads={billingUploads}
+          tags={billingTags}
+          onUpdateEntry={changeBillingEntry}
+          onCreateTag={addBillingTag}
           isUploading={isUploadingBilling}
           isRestoring={isRestoringBilling}
           noteDrafts={billingNoteDrafts}
@@ -13028,261 +13061,12 @@ function getBillingCurrentValue(entry) {
   return parseUploadCurrency(getBillingValueByLabel(entry.rowData, ['valores', 'atual']));
 }
 
-function BillingWorkspace({
-  activeSeller,
-  entries,
-  uploads,
-  isUploading,
-  isRestoring,
-  noteDrafts,
-  onChangeNote,
-  onRemoveEntry,
-  onRestoreUpload,
-  onSaveNote,
-  onSelectSeller,
-  onUpload,
-}) {
-  const tableWrapRef = useRef(null);
-  const tableRef = useRef(null);
-  const topScrollRef = useRef(null);
-  const [tableScrollWidth, setTableScrollWidth] = useState(0);
-  const [searchTermsBySeller, setSearchTermsBySeller] = useState(() => ({}));
-  const [sortStateBySeller, setSortStateBySeller] = useState(() => ({}));
-  const sellerEntries = useMemo(() => entries.filter((entry) => entry.seller === activeSeller), [activeSeller, entries]);
-  const activeSearchTerm = searchTermsBySeller[activeSeller] || '';
-  const activeSort = sortStateBySeller[activeSeller] || { key: '', direction: 'asc' };
-  const activeUpload = uploads.find((upload) => upload.seller === activeSeller);
-  const totalsBySeller = useMemo(
-    () =>
-      billingSellers.reduce((acc, seller) => {
-        acc[seller] = entries
-          .filter((entry) => entry.seller === seller)
-          .reduce((sum, entry) => sum + getBillingCurrentValue(entry), 0);
-        return acc;
-      }, {}),
-    [entries],
-  );
-  const columns = useMemo(() => {
-    const labels = [];
-    sellerEntries.forEach((entry) => {
-      Object.keys(entry.rowData || {}).forEach((label) => {
-        if (!isIgnoredBillingColumn(label) && !labels.includes(label)) labels.push(label);
-      });
-    });
-    return labels;
-  }, [sellerEntries]);
-  const visibleSellerEntries = useMemo(() => {
-    const normalizedSearch = normalizeBillingSearchText(activeSearchTerm);
-    const filteredEntries = normalizedSearch
-      ? sellerEntries.filter((entry) => normalizeBillingSearchText(getBillingSearchText(entry)).includes(normalizedSearch))
-      : sellerEntries;
-
-    if (!activeSort.key) return filteredEntries;
-
-    return [...filteredEntries].sort((a, b) => {
-      const valueA = getBillingSortValue(a, activeSort.key);
-      const valueB = getBillingSortValue(b, activeSort.key);
-      let result = 0;
-
-      if (activeSort.key === 'name') {
-        result = String(valueA).localeCompare(String(valueB), 'pt-BR');
-      } else {
-        result = Number(valueA || 0) - Number(valueB || 0);
-      }
-
-      if (result !== 0) return activeSort.direction === 'desc' ? result * -1 : result;
-      return Number(a.orderIndex || 0) - Number(b.orderIndex || 0);
-    });
-  }, [activeSearchTerm, activeSort, sellerEntries]);
-
-  useEffect(() => {
-    function updateScrollWidth() {
-      const nextWidth = tableRef.current?.scrollWidth || tableWrapRef.current?.scrollWidth || 0;
-      setTableScrollWidth(nextWidth);
-    }
-
-    updateScrollWidth();
-    window.addEventListener('resize', updateScrollWidth);
-
-    if (typeof ResizeObserver === 'undefined') {
-      return () => window.removeEventListener('resize', updateScrollWidth);
-    }
-
-    const resizeObserver = new ResizeObserver(updateScrollWidth);
-    if (tableRef.current) resizeObserver.observe(tableRef.current);
-    if (tableWrapRef.current) resizeObserver.observe(tableWrapRef.current);
-
-    return () => {
-      window.removeEventListener('resize', updateScrollWidth);
-      resizeObserver.disconnect();
-    };
-  }, [visibleSellerEntries.length, columns.length]);
-
-  function updateSearchTerm(value) {
-    setSearchTermsBySeller((current) => ({ ...current, [activeSeller]: value }));
-  }
-
-  function changeSort(sortKey) {
-    setSortStateBySeller((current) => {
-      const currentSort = current[activeSeller] || { key: '', direction: 'asc' };
-      const nextDirection = sortKey === 'name' ? 'asc' : currentSort.key === sortKey && currentSort.direction === 'asc' ? 'desc' : 'asc';
-      return { ...current, [activeSeller]: { key: sortKey, direction: nextDirection } };
-    });
-  }
-
-  function renderHeader(column) {
-    const sortKey = getBillingSortKeyForColumn(column);
-    if (!sortKey) return column;
-
-    const directionLabel = activeSort.key === sortKey ? (activeSort.direction === 'asc' ? '↑' : '↓') : '';
-    return (
-      <button className="sortable-header-button" type="button" onClick={() => changeSort(sortKey)}>
-        {column}
-        <span>{directionLabel}</span>
-      </button>
-    );
-  }
-
-  function syncTableScrollFromTop(event) {
-    if (tableWrapRef.current) tableWrapRef.current.scrollLeft = event.currentTarget.scrollLeft;
-  }
-
-  function syncTopScrollFromTable(event) {
-    if (topScrollRef.current) topScrollRef.current.scrollLeft = event.currentTarget.scrollLeft;
-  }
-
-  return (
-    <section className="billing-panel">
-      <div className="panel-toolbar">
-        <div className="section-title">
-          <FileText size={20} />
-          <h2>Cobrança</h2>
-        </div>
-        <div className="panel-actions">
-          <label className="secondary-button compact file-button">
-            <Upload size={16} />
-            {isUploading ? 'Importando...' : `Upload ${activeSeller}`}
-            <input
-              accept=".xlsx"
-              hidden
-              type="file"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                event.target.value = '';
-                onUpload(file, activeSeller);
-              }}
-            />
-          </label>
-          <button
-            className="danger-button compact"
-            type="button"
-            disabled={isUploading || isRestoring || !activeUpload?.canRestore}
-            title={
-              activeUpload?.canRestore
-                ? 'Restaura a cobrança anterior deste vendedor'
-                : 'Não há upload anterior disponível'
-            }
-            onClick={() => onRestoreUpload(activeSeller)}
-          >
-            <RefreshCw size={16} />
-            {isRestoring ? 'Restaurando...' : 'Excluir último upload'}
-          </button>
-          {activeUpload && (
-            <span className="billing-last-upload">
-              Último upload: {formatActivityDate(activeUpload.uploadedAt)} por {activeUpload.userName || activeUpload.userEmail}
-            </span>
-          )}
-        </div>
-      </div>
-
-      <div className="tabs billing-tabs" role="tablist" aria-label="Vendedores cobrança">
-        {billingSellers.map((seller) => (
-          <button
-            className={activeSeller === seller ? 'tab active' : 'tab'}
-            key={seller}
-            type="button"
-            onClick={() => onSelectSeller(seller)}
-          >
-            {seller}
-            <span>{formatCurrencyValue(totalsBySeller[seller] || 0)}</span>
-            <strong>{entries.filter((entry) => entry.seller === seller).length}</strong>
-          </button>
-        ))}
-      </div>
-
-      <div className="billing-table-tools">
-        <label className="search-box billing-search-box">
-          <Search size={18} />
-          <input
-            value={activeSearchTerm}
-            onChange={(event) => updateSearchTerm(event.target.value)}
-            placeholder="Buscar por nome, Nº pedido ou título número"
-          />
-        </label>
-      </div>
-
-      <div className="table-top-scroll" ref={topScrollRef} onScroll={syncTableScrollFromTop} aria-label="Mover tabela lateralmente">
-        <div style={{ width: `${tableScrollWidth}px` }} />
-      </div>
-
-      <div className="table-wrap billing-table-wrap" ref={tableWrapRef} onScroll={syncTopScrollFromTable}>
-        <table className="quote-table billing-table" ref={tableRef}>
-          <thead>
-            <tr>
-              {columns.map((column) => (
-                <th key={column}>{renderHeader(column)}</th>
-              ))}
-              <th>Observação</th>
-              <th>Ações</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleSellerEntries.map((entry) => (
-              <tr className="quote-row" key={entry.id}>
-                {columns.map((column) => (
-                  <td key={column}>{formatBillingDisplayValue(column, entry.rowData?.[column])}</td>
-                ))}
-                <td>
-                  <textarea
-                    className="billing-note-input"
-                    value={noteDrafts[entry.id] ?? entry.notes ?? ''}
-                    onBlur={() => onSaveNote(entry)}
-                    onChange={(event) => onChangeNote(entry.id, event.target.value)}
-                    placeholder="Observação"
-                    rows="2"
-                  />
-                </td>
-                <td>
-                  <button
-                    className="icon-button"
-                    type="button"
-                    title="Excluir cobrança"
-                    aria-label="Excluir cobrança"
-                    onClick={() => onRemoveEntry(entry)}
-                  >
-                    <Trash2 size={17} />
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      {sellerEntries.length === 0 && (
-        <div className="empty-state">
-          <FileText size={28} />
-          <p>Nenhuma cobrança importada para {activeSeller}.</p>
-        </div>
-      )}
-      {sellerEntries.length > 0 && visibleSellerEntries.length === 0 && (
-        <div className="empty-state">
-          <Search size={28} />
-          <p>Nenhuma cobrança encontrada para a busca atual.</p>
-        </div>
-      )}
-    </section>
-  );
+function BillingWorkspace(props) {
+  return <BillingWorkspacePanel {...props} sellers={billingSellers} helpers={{
+    currency: formatCurrencyValue, activityDate: formatActivityDate, displayValue: formatBillingDisplayValue,
+    sortKey: getBillingSortKeyForColumn, sortValue: getBillingSortValue, numericValue: getBillingCurrentValue,
+    searchText: getBillingSearchText, ignoreColumn: isIgnoredBillingColumn,
+  }} />;
 }
 
 function formatRotaxPartPrice(value) {

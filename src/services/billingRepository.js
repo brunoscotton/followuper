@@ -1,8 +1,27 @@
 import { supabase } from './supabaseClient';
+import { mergeBillingRows as mergeRowsWithNotes, validateBillingTag } from './billingWorkflow';
 
 const STORAGE_KEY = 'followuper.billingEntries.v1';
 const UPLOADS_STORAGE_KEY = 'followuper.billingUploads.v1';
 const SNAPSHOTS_STORAGE_KEY = 'followuper.billingUploadSnapshots.v1';
+const TAGS_STORAGE_KEY = 'followuper.billingTags.v1';
+
+function localTags() {
+  try { return JSON.parse(localStorage.getItem(TAGS_STORAGE_KEY) || '[]'); } catch { return []; }
+}
+
+async function loadAllBillingRows(seller) {
+  const rows = [];
+  for (let offset = 0; ; ) {
+    let query = supabase.from('billing_entries').select('*').order('id', { ascending: true });
+    if (seller) query = query.eq('seller', seller);
+    const { data, error } = await query.range(offset, offset + 499);
+    if (error) throw error;
+    if (!data?.length) return rows;
+    rows.push(...data);
+    offset += data.length;
+  }
+}
 
 function loadLocalBillingEntries() {
   try {
@@ -64,6 +83,9 @@ function toBillingEntry(row) {
     rowKey: row.row_key || '',
     rowData: row.row_data || {},
     notes: row.notes || '',
+    isPending: row.is_pending === true,
+    pendingFinalized: row.pending_finalized === true,
+    tagIds: Array.isArray(row.tag_ids) ? row.tag_ids : [],
     orderIndex: Number(row.order_index || 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -90,67 +112,63 @@ function toRow(entry) {
   if ('rowKey' in entry) row.row_key = entry.rowKey || '';
   if ('rowData' in entry) row.row_data = entry.rowData || {};
   if ('notes' in entry) row.notes = entry.notes || '';
+  if ('isPending' in entry) row.is_pending = entry.isPending === true;
+  if ('pendingFinalized' in entry) row.pending_finalized = entry.pendingFinalized === true;
+  if ('tagIds' in entry) row.tag_ids = entry.tagIds || [];
   if ('orderIndex' in entry) row.order_index = Number(entry.orderIndex || 0);
   if ('createdAt' in entry) row.created_at = entry.createdAt;
   if ('updatedAt' in entry) row.updated_at = entry.updatedAt;
   return row;
 }
 
-function mergeRowsWithNotes(seller, rows, existingRows) {
-  const now = new Date().toISOString();
-  const existingByKey = new Map(existingRows.map((entry) => [entry.rowKey, entry]));
-  const usedExistingIds = new Set();
-
-  return rows.map((row, index) => {
-    let existing = existingByKey.get(row.rowKey);
-    if (!existing && row.legacyRowKey) {
-      const legacyEntry = existingByKey.get(row.legacyRowKey);
-      if (legacyEntry && !usedExistingIds.has(legacyEntry.id)) existing = legacyEntry;
-    }
-    if (existing?.id) usedExistingIds.add(existing.id);
-
-    return {
-      id: existing?.id || `${seller}-${row.rowKey}`,
-      seller,
-      rowKey: row.rowKey,
-      rowData: row.rowData,
-      notes: existing?.notes || '',
-      orderIndex: index,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
-  });
-}
-
 export async function loadBillingEntries() {
   if (!supabase) {
-    return { entries: sortBillingEntries(loadLocalBillingEntries()), uploads: loadLocalBillingUploads(), mode: 'local' };
+    return { entries: sortBillingEntries(loadLocalBillingEntries()), uploads: loadLocalBillingUploads(), tags: localTags(), mode: 'local' };
   }
-
-  const [entriesResult, uploadsResult] = await Promise.all([
-    supabase
-      .from('billing_entries')
-      .select('*')
-      .order('seller', { ascending: true })
-      .order('order_index', { ascending: true }),
+  const [entryRows, uploadsResult, tags] = await Promise.all([
+    loadAllBillingRows(),
     supabase.from('billing_uploads').select('*').order('uploaded_at', { ascending: false }),
+    loadBillingTags(),
   ]);
-
-  if (entriesResult.error) {
-    if (isMissingTableError(entriesResult.error)) {
-      return { entries: sortBillingEntries(loadLocalBillingEntries()), uploads: loadLocalBillingUploads(), mode: 'local' };
-    }
-    throw entriesResult.error;
-  }
-
-  const entries = sortBillingEntries(entriesResult.data.map(toBillingEntry));
-  const uploads = uploadsResult.error && isMissingTableError(uploadsResult.error)
-    ? loadLocalBillingUploads()
-    : (uploadsResult.data || []).map(toBillingUpload);
-  if (uploadsResult.error && !isMissingTableError(uploadsResult.error)) throw uploadsResult.error;
+  if (uploadsResult.error) throw uploadsResult.error;
+  const entries = sortBillingEntries(entryRows.map(toBillingEntry));
+  const uploads = (uploadsResult.data || []).map(toBillingUpload);
   saveLocalBillingEntries(entries);
   saveLocalBillingUploads(uploads);
-  return { entries, uploads, mode: 'supabase' };
+  return { entries, uploads, tags, mode: 'supabase' };
+}
+
+export async function loadBillingTags() {
+  if (!supabase) return localTags();
+  const tags = [];
+  for (let offset = 0; ; ) {
+    const { data, error } = await supabase.from('billing_tags').select('id,name,color')
+      .order('id', { ascending: true }).range(offset, offset + 499);
+    if (error) {
+      if (isMissingTableError(error)) throw new Error('Aplique a migração de Pendências do Supabase antes de usar cobranças e tags.');
+      throw error;
+    }
+    if (!data?.length) break;
+    tags.push(...data); offset += data.length;
+  }
+  return tags.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+export async function createBillingTag(name, color) {
+  const values = validateBillingTag(name, color);
+  if (!supabase) {
+    const tags = localTags();
+    if (tags.some(tag => tag.name.toLowerCase() === values.name.toLowerCase())) throw new Error('Já existe uma tag com esse nome. Selecione a existente.');
+    const tag = { id: crypto.randomUUID(), ...values };
+    localStorage.setItem(TAGS_STORAGE_KEY, JSON.stringify([...tags, tag]));
+    return tag;
+  }
+  const { data, error } = await supabase.from('billing_tags').insert(values).select('id,name,color').single();
+  if (error) {
+    if (error.code === '23505') throw new Error('Já existe uma tag com esse nome. Selecione a existente.');
+    throw error;
+  }
+  return data;
 }
 
 export async function recordBillingUpload(upload) {
@@ -204,25 +222,7 @@ export async function replaceBillingEntriesForSeller(seller, rows) {
     return nextSellerRows;
   }
 
-  const { data: existingData, error: existingError } = await supabase
-    .from('billing_entries')
-    .select('*')
-    .eq('seller', seller);
-  if (existingError) throw existingError;
-
-  const nextRows = mergeRowsWithNotes(seller, rows, (existingData || []).map(toBillingEntry));
-
-  const { error: deleteError } = await supabase.from('billing_entries').delete().eq('seller', seller);
-  if (deleteError) throw deleteError;
-  if (nextRows.length === 0) return [];
-
-  const { data, error } = await supabase
-    .from('billing_entries')
-    .insert(nextRows.map(toRow))
-    .select('*');
-  if (error) throw error;
-
-  return sortBillingEntries(data.map(toBillingEntry));
+  return (await replaceBillingEntriesForSellerWithSnapshot(seller, rows, { fileName: '' })).entries;
 }
 
 export async function replaceBillingEntriesForSellerWithSnapshot(seller, rows, upload) {
@@ -243,18 +243,17 @@ export async function replaceBillingEntriesForSellerWithSnapshot(seller, rows, u
 
     const nextSellerRows = mergeRowsWithNotes(seller, rows, previousSellerEntries);
     saveLocalBillingEntries([...existingEntries.filter((entry) => entry.seller !== seller), ...nextSellerRows]);
-    const savedUpload = { ...nextUpload, entryCount: nextSellerRows.length, canRestore: true };
+    const savedUpload = { ...nextUpload, entryCount: rows.length, canRestore: true };
     saveLocalBillingUploads([savedUpload, ...existingUploads.filter((item) => item.seller !== seller)]);
     return { entries: nextSellerRows, upload: savedUpload };
   }
 
-  const { data: existingData, error: existingError } = await supabase
-    .from('billing_entries')
-    .select('*')
-    .eq('seller', seller);
-  if (existingError) throw existingError;
+  // Explicit columns fail safely on an unmigrated database, before any replacement.
+  const { error: schemaError } = await supabase.from('billing_entries').select('is_pending,pending_finalized,tag_ids').limit(0);
+  if (schemaError) throw new Error('Aplique a migração de Pendências do Supabase antes de importar cobranças.');
+  const existingData = await loadAllBillingRows(seller);
 
-  const nextRows = mergeRowsWithNotes(seller, rows, (existingData || []).map(toBillingEntry));
+  const nextRows = mergeRowsWithNotes(seller, rows, existingData.map(toBillingEntry), { retainMissingPending: false });
   const uploadPayload = {
     file_name: nextUpload.fileName || '',
     user_id: nextUpload.userId || null,
@@ -285,7 +284,7 @@ export async function replaceBillingEntriesForSellerWithSnapshot(seller, rows, u
   if (uploadError) throw uploadError;
 
   return {
-    entries: sortBillingEntries((data || []).map(toBillingEntry)),
+    entries: sortBillingEntries((await loadAllBillingRows(seller)).map(toBillingEntry)),
     upload: toBillingUpload(uploadData),
   };
 }
@@ -330,7 +329,7 @@ export async function restoreLastBillingUpload(seller) {
   if (uploadError) throw uploadError;
 
   return {
-    entries: sortBillingEntries((data || []).map(toBillingEntry)),
+    entries: sortBillingEntries((await loadAllBillingRows(seller)).map(toBillingEntry)),
     upload: uploadData ? toBillingUpload(uploadData) : null,
   };
 }
@@ -372,6 +371,9 @@ export function subscribeToBillingChanges(onChange) {
 
   const channel = supabase
     .channel('public:billing_entries')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'billing_tags' }, (payload) => {
+      onChange({ collection: 'tags', eventType: payload.eventType, tag: payload.new?.id ? payload.new : null, oldId: payload.old?.id });
+    })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'billing_entries' }, (payload) => {
       onChange({
         collection: 'entries',

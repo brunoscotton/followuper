@@ -1,0 +1,11 @@
+<!doctype html><html lang="pt-BR"><meta charset="UTF-8"><title>Dados fictícios de teste de cobranças</title>
+<p>Esta página prepara somente dados fictícios no navegador local e abre o Followuper.</p>
+<script type="module">
+import { entries, tags } from './fixtures/billingDemo.js';
+if (!['localhost', '127.0.0.1'].includes(location.hostname)) throw new Error('Fixture somente para uso local');
+localStorage.setItem('followuper.billingEntries.v1', JSON.stringify(entries));
+localStorage.setItem('followuper.billingTags.v1', JSON.stringify(tags));
+localStorage.setItem('followuper.billingUploads.v1', '[]');
+localStorage.setItem('followuper.billingNoteDrafts.v1', '{}');
+location.href = '/';
+</script></html>
