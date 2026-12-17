@@ -8850,7 +8850,7 @@ function SalesDashboard({
 
     async function loadDollarQuote() {
       try {
-        const response = await fetch('https://economia.awesomeapi.com.br/json/last/USD-BRL');
+        const response = await fetch('/api/dollar-quotes?pairs=USD-BRL');
         if (!response.ok) throw new Error('cotacao_indisponivel');
         const data = await response.json();
         const quote = data?.USDBRL;
